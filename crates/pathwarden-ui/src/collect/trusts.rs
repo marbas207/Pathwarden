@@ -674,7 +674,11 @@ mod tests {
         read: bool,
         pick: &dyn Fn(&ConnectionCheck) -> Vec<String>,
     ) -> Vec<(String, anyhow::Result<ConnectionCheck>)> {
-        HOME_CHECKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Only sevenkingdoms.local's checks count: the other test that uses
+        // this stub reads big.sevenkingdoms.local at the same time.
+        if req.domain.eq_ignore_ascii_case("sevenkingdoms.local") {
+            HOME_CHECKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         let mut t = goad();
         if req.domain.starts_with("big.") {
             t.forest = (0..60)

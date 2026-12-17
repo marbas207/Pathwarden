@@ -969,12 +969,16 @@ fn tier_zero_patterns_are_previewed() {
         "{out}"
     );
     // Everything: refused without --force, and nothing is saved.
-    let e = err(&add(&["*"]));
+    let all = add(&["*"]);
+    let e = err(&all);
     assert!(
         e.contains("This pattern matches 25 of the 33 objects"),
         "{e}"
     );
     assert!(e.contains("Add --force to add it anyway."), "{e}");
+    // Said once: in the error, not also as a preview.
+    let out = String::from_utf8_lossy(&all.stdout);
+    assert!(!out.contains("matches 25 of the 33"), "{out}");
     // Nothing yet: said, and added, as the app does.
     let out = ok(&add(&["T0-*"]));
     assert!(

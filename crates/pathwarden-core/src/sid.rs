@@ -42,6 +42,7 @@ pub fn well_known_name(id: &str) -> Option<&'static str> {
     let name = match sid {
         "S-1-1-0" => "EVERYONE",
         "S-1-5-11" => "AUTHENTICATED USERS",
+        "S-1-5-18" => "SYSTEM",
         "S-1-5-9" => "ENTERPRISE DOMAIN CONTROLLERS",
         "S-1-5-32-544" => "ADMINISTRATORS",
         "S-1-5-32-545" => "USERS",
@@ -94,8 +95,12 @@ pub fn is_broad_group(id: &str) -> bool {
 
 /// Why an identifier is Tier Zero by definition, if it is.
 pub fn tier_zero_reason(id: &str) -> Option<&'static str> {
-    let (_, sid) = split_prefixed(id);
+    let (domain, sid) = split_prefixed(id);
     match sid {
+        // SYSTEM in a domain's permissions (the owner of DnsAdmins, say) is
+        // the domain controllers' own system account: only code running on
+        // a domain controller acts as it there.
+        "S-1-5-18" if domain.is_some() => Some("Local System of the domain controllers"),
         "S-1-5-9" => Some("Enterprise Domain Controllers"),
         "S-1-5-32-544" => Some("Builtin Administrators"),
         "S-1-5-32-548" => Some("Account Operators"),
@@ -155,5 +160,9 @@ mod tests {
         assert!(!is_broad_group("S-1-5-21-1-2-3-512"));
         assert!(tier_zero_reason("S-1-5-21-1-2-3-519").is_some());
         assert!(tier_zero_reason("S-1-5-21-1-2-3-513").is_none());
+        // SYSTEM in a domain's permissions is the domain controllers'.
+        assert!(tier_zero_reason("ESSOS.LOCAL-S-1-5-18").is_some());
+        assert!(tier_zero_reason("S-1-5-18").is_none());
+        assert_eq!(display_name("ESSOS.LOCAL-S-1-5-18"), "SYSTEM@ESSOS.LOCAL");
     }
 }

@@ -1073,11 +1073,15 @@ fn tier_zero(t: &Target, action: TierZeroAction) -> Result<()> {
                 let preview = graph
                     .as_ref()
                     .map(|g| pathwarden_core::tierzero::preview(g, p, &config.tier_zero));
-                print_preview(p, preview.as_ref());
+                // Too broad without --force: said once, in the error.
                 if let Some(pv) = preview.as_ref().filter(|pv| pv.too_broad() && !force) {
                     let (head, why) = pv.broad_words();
-                    bail!("{head} {why} Add --force to add it anyway.");
+                    bail!(
+                        "{}: {head} {why} Add --force to add it anyway.",
+                        ui::safe(p)
+                    );
                 }
+                print_preview(p, preview.as_ref());
             }
             match &graph {
                 Some(g) => {
