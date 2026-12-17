@@ -2536,15 +2536,15 @@ mod tests {
             why: Some("connection refused.".into()),
             schema_unread: false,
         };
-        assert_eq!(d.line(), "fabrikam.local: couldn't reach dc01.fabrikam.local");
+        assert_eq!(
+            d.line(),
+            "fabrikam.local: couldn't reach dc01.fabrikam.local"
+        );
         assert_eq!(
             d.not_read_words(),
             "Couldn't reach fabrikam.local (dc01.fabrikam.local: connection refused)."
         );
-        assert_eq!(
-            read("contoso.local").line(),
-            "contoso.local: read"
-        );
+        assert_eq!(read("contoso.local").line(), "contoso.local: read");
         assert_eq!(
             DomainRead {
                 schema_unread: true,
@@ -2553,7 +2553,10 @@ mod tests {
             .line(),
             "fabrikam.local: read, without its schema"
         );
-        assert_eq!(dn_domain("CN=X,OU=Y,DC=Fabrikam,DC=local"), "fabrikam.local");
+        assert_eq!(
+            dn_domain("CN=X,OU=Y,DC=Fabrikam,DC=local"),
+            "fabrikam.local"
+        );
         let sentence = DomainRead {
             why: Some("The domain controller refused the connection. Check the name.".into()),
             ..d
