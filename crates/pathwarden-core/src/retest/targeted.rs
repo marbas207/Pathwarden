@@ -1315,6 +1315,34 @@ mod tests {
         assert_eq!(r.verdict, Verdict::Fixed, "{r:?}");
     }
 
+    /// #20: the retest of a finding in another domain, read from the run's
+    /// own domain controller. That DC doesn't hold the other domain's
+    /// objects, so it returns none of them and answers noSuchObject (LDAP 32)
+    /// to the lookup by SID, which the collector reports as deleted. Nothing
+    /// was read from the finding's domain: the verdict must be Can't tell,
+    /// never Fixed.
+    #[test]
+    fn a_finding_in_another_domain_read_from_the_wrong_dc_is_not_fixed() {
+        let s = slice();
+        // CAROL's GenericAll on CHILD_DA: every object is in the child domain.
+        let f = fp(&s, "PW-003");
+        let ids = refresh_of(&s, &f);
+        for id in &ids {
+            assert!(id.starts_with(CHILD), "{id} not in the child domain");
+        }
+        // What contoso's DC returns: none of them...
+        let fresh = reread(&[], |_| {});
+        // ...and "no such object" for each, taken as deleted.
+        let wrong_dc = HostReads {
+            reads: Vec::new(),
+            skipped: Some(HOSTS_NOT_READ.into()),
+            deleted: ids.clone(),
+        };
+        let r = s.retest_with(&f, &fresh, &wrong_dc, NOW).unwrap();
+        eprintln!("#20 verdict today: {:?} {:?}", r.verdict, r.details);
+        assert_eq!(r.verdict, Verdict::CantTell, "{r:?}");
+    }
+
     #[test]
     fn a_split_dcsync_grant_and_deleted_objects() {
         let s = slice();
