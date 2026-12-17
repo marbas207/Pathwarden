@@ -14,7 +14,7 @@ fails, a simpler way to add plugins and actions, and plugin tickets shown on
 their findings. From here to 1.0, release candidates carry fixes and making
 existing features easier to use.
 
-- **1.0.0-rc.5:** fixes reported against rc.4.
+- **1.0.0-rc.5:** fixes reported against rc.4 (#20, #22, #23), plus Tier Zero by name pattern and re-analyze with current settings (#19).
 - **1.0:** when the release candidates have run without new problems.
 
 ## After 1.0
