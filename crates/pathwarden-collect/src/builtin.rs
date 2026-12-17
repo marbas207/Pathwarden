@@ -131,6 +131,8 @@ mod streams_tests;
 // Where a collection's time goes (PATHWARDEN_TIMINGS=1 for details).
 mod timings;
 use timings::Timings;
+// The domain's own trusts, read at the connection check.
+mod dirtrusts;
 // Targeted re-collection for retesting one finding (`crate::refresh`).
 pub(crate) mod targeted;
 
@@ -984,6 +986,7 @@ fn job_for(req: &CollectRequest, method: CollectionMethod) -> Result<Job, String
 pub(crate) fn check(
     req: &CollectRequest,
     sign_in: &crate::RunSignIn,
+    read_trusts: bool,
 ) -> Result<ConnectionCheck, ConnectionError> {
     let Plan { method, .. } = plan(req).map_err(|e| ConnectionError::settings(e.to_string()))?;
     let mut job = job_for(req, method).map_err(ConnectionError::settings)?;
@@ -996,9 +999,12 @@ pub(crate) fn check(
     let tgt = needs_tgt(req);
     let fell_back = runtime.block_on(fall_back(&mut job, try_ldaps, false, &|_| {}));
     let result = runtime.block_on(async {
-        tokio::time::timeout(CHECK_TIMEOUT, check_async(&job, tgt, not_found.as_ref()))
-            .await
-            .unwrap_or_else(|_| Err(ConnectionError::new("timeout: no answer within a minute")))
+        tokio::time::timeout(
+            CHECK_TIMEOUT,
+            check_async(&job, tgt, not_found.as_ref(), read_trusts),
+        )
+        .await
+        .unwrap_or_else(|_| Err(ConnectionError::new("timeout: no answer within a minute")))
     });
     let ldaps = job.ldaps;
     drop(job);
@@ -1035,6 +1041,7 @@ async fn check_async(
     job: &Job,
     tgt: bool,
     not_found: Option<&crate::locate::NotFound>,
+    read_trusts: bool,
 ) -> Result<ConnectionCheck, ConnectionError> {
     let (mut ldap, driver, dc_fqdn, contexts) = open(job, &|_| {}, &|_| {})
         .await
@@ -1140,6 +1147,21 @@ async fn check_async(
             }
         }
     }
+    // Its trusts, for the trusted domains a run can collect too: only
+    // when asked (the Trusted domains step's own read).
+    let trusts = if read_trusts {
+        Some(
+            dirtrusts::read(
+                &mut ldap,
+                &job.domain,
+                &base,
+                contexts.configuration.as_deref(),
+            )
+            .await,
+        )
+    } else {
+        None
+    };
     let deadline = tokio::time::Instant::now() + COUNT_BUDGET;
     // sAMAccountType: normal user accounts, then computer accounts.
     let users = count(&mut ldap, &base, "(sAMAccountType=805306368)", deadline).await;
@@ -1158,6 +1180,7 @@ async fn check_async(
         computers,
         kerberos,
         warnings,
+        trusts,
         ..ConnectionCheck::default()
     })
 }

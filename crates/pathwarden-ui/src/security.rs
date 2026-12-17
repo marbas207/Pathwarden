@@ -370,6 +370,19 @@ fn allowed_origin(state: &AppState, origin: &str) -> bool {
         .is_some_and(|h| allowed_host(state, h))
 }
 
+/// A request's browser session, as a key that isn't its secret: a hash of
+/// the session cookie ("" without one). For state kept per session.
+pub fn session_tag(state: &AppState, headers: &HeaderMap) -> String {
+    use sha2::{Digest, Sha256};
+    match session_cookie(headers, &state.cookie_name) {
+        Some(v) => Sha256::digest(v.as_bytes())[..16]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+        None => String::new(),
+    }
+}
+
 fn session_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
         .get_all(header::COOKIE)

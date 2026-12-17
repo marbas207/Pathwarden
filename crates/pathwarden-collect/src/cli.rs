@@ -164,6 +164,11 @@ pub struct CollectArgs {
     /// the domain controller slows down.
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(1..=8))]
     pub read_streams: Option<u8>,
+
+    /// The password, once asked for ([`CollectArgs::first_request`]): never
+    /// from the command line.
+    #[arg(skip)]
+    pub password: Option<Secret>,
 }
 
 /// How much `pathwarden collect` prints while it runs.
@@ -198,8 +203,24 @@ impl CollectArgs {
     }
 
     /// Builds the request for the first domain, prompting for the password
-    /// when needed.
-    pub fn into_request(self) -> anyhow::Result<CollectRequest> {
+    /// when needed (unless [`CollectArgs::first_request`] did).
+    pub fn into_request(mut self) -> anyhow::Result<CollectRequest> {
+        let password = self.password.take();
+        self.request(password)
+    }
+
+    /// The request for the first domain, keeping the arguments: the
+    /// password asked for (if any) stays in them, so
+    /// [`CollectArgs::into_request`] doesn't ask again.
+    pub fn first_request(&mut self) -> anyhow::Result<CollectRequest> {
+        if let (Some(user), None, None) = (&self.user, &self.kerberos, &self.password) {
+            self.password = Some(read_password(user)?);
+        }
+        let copy = self.password.as_ref().map(|p| Secret::new(p.expose()));
+        self.request(copy)
+    }
+
+    fn request(&self, password: Option<Secret>) -> anyhow::Result<CollectRequest> {
         let (server, servers) = parse_servers(&self.server, self.first_domain())?;
         // A full path from here on: what is checked, signed or not,
         // and run is the same file, named in full.
@@ -218,13 +239,16 @@ impl CollectArgs {
             (Some(_), Some(_)) => anyhow::bail!("Use either --user or --kerberos, not both."),
             (Some(user), None) => Auth::Password {
                 user: user.clone(),
-                password: read_password(user)?,
+                password: match password {
+                    Some(p) => p,
+                    None => read_password(user)?,
+                },
             },
             (None, Some(cc)) => Auth::KerberosCache { ccache: cc.clone() },
             (None, None) => Auth::CurrentUser,
         };
         Ok(CollectRequest {
-            domain: self.domain.into_iter().next().unwrap_or_default(),
+            domain: self.first_domain().to_string(),
             server,
             servers,
             locate_dc: false,
@@ -236,7 +260,7 @@ impl CollectArgs {
             allow_unsigned_smb: self.allow_unsigned_smb,
             service_reads: !self.no_service_reads,
             task_reads: !self.no_task_reads,
-            output_dir: self.out,
+            output_dir: self.out.clone(),
             method,
             scope: self.scope.unwrap_or_default(),
             expected_objects: None,

@@ -485,8 +485,7 @@ fn something_off_stops_and_saves_nothing() {
 /// that fails for one: asks first (`--yes` where nothing can answer), each
 /// domain into its own folder, a table of how each went, exit status 3
 /// when some weren't collected; `--save` saves the others as one run, with
-/// each domain's outcome; `--trusted` adds the domains the last run says
-/// this account can read.
+/// each domain's outcome.
 #[cfg(windows)]
 #[test]
 fn collect_several_domains() {
@@ -576,57 +575,23 @@ fn collect_several_domains() {
     assert_eq!(doms[0]["collected"], true);
     assert_eq!(doms[1]["collected"], false);
 
-    // --trusted: the readable trusted domains of the domain's last run.
-    let data = repo("testdata/trusts");
-    ok(&pw(
-        &dir,
-        &[
-            "run",
-            "-i",
-            &data,
-            "--save",
-            "--workspace",
-            &w,
-            "--new-env",
-            "Contoso",
-        ],
-    ));
-    let out = pw(
-        &dir,
-        &[
-            "collect",
-            "-d",
-            "contoso.local",
-            "--trusted",
-            "--workspace",
-            &w,
-            "--sharphound",
-            &s,
-            "-o",
-            "out3",
-            "--yes",
-            "-q",
-        ],
-    );
-    let err = String::from_utf8_lossy(&out.stderr).into_owned();
-    let text = ok(&out);
-    // Only the child domain: the others' own trust records, which say
-    // whether they use selective authentication, aren't in the run (lab
-    // item 53).
-    assert!(text.contains("Collected 2 of 2 domains"), "{text}");
-    assert!(text.contains("CHILD.CONTOSO.LOCAL"), "{text}");
-    for d in ["FABRIKAM.COM", "TAILSPIN.COM", "WINGTIP.COM"] {
-        assert!(!text.contains(d), "{d}: {text}");
-        assert!(
-            err.contains(&format!(
-                "{d} left out: Your account may not be allowed to sign in there. Name it \
-                 with --domain to try."
-            )),
-            "{d}: {err}"
+    // --trusted reads the domain's trusts from its directory, which no test
+    // here can reach: `collect::trusts` and main.rs's
+    // `trusted_reads_the_trusts_with_no_earlier_run` cover the list; here,
+    // the build without the built-in collector stops before anything runs.
+    if !cfg!(feature = "builtin-collector") {
+        let out = pw(
+            &dir,
+            &["collect", "-d", "contoso.local", "--trusted", "-o", "out8"],
         );
+        assert_eq!(out.status.code(), Some(2));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("doesn't include the built-in collector"),
+            "{err}"
+        );
+        assert!(!dir.join("out8").exists());
     }
-    assert!(!text.contains("NORTHWIND.COM"), "{text}");
-    assert!(!err.contains("NORTHWIND.COM"), "{err}");
 
     // --server DOMAIN=HOST: that domain's collector is given that host.
     let checked = dir.join("SharpHoundDc.cmd");
@@ -678,25 +643,6 @@ fn collect_several_domains() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(!dir.join("out7").exists());
-    // A domain no run has collected: say so.
-    let out = pw(
-        &dir,
-        &[
-            "collect",
-            "-d",
-            "other.local",
-            "--trusted",
-            "--workspace",
-            &w,
-            "--sharphound",
-            &s,
-            "-o",
-            "out4",
-            "--yes",
-        ],
-    );
-    assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("No run of other.local"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

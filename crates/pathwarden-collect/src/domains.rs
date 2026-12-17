@@ -516,6 +516,98 @@ pub fn test_domains(
     out
 }
 
+/// A trusted domain still being checked when [`test_domains_then`] stops
+/// waiting.
+pub const NOT_IN_TIME: &str =
+    "This domain didn't answer in time, so Pathwarden stopped waiting for it.";
+
+/// The Trusted domains step's checks: `req`'s domain once, reading its
+/// trusts (with `read_trusts`), then the trusted domains `pick` names from
+/// that check, at most `workers` at a time, as [`test_domains`] checks them
+/// (the first domain's Kerberos ticket shared). A domain still being
+/// checked at `deadline` comes back as an error ([`NOT_IN_TIME`]); its
+/// check goes on in the background and ends on its own time limit. Only
+/// the first domain's result when its check fails.
+pub fn test_domains_then(
+    req: &CollectRequest,
+    read_trusts: bool,
+    pick: &dyn Fn(&ConnectionCheck) -> Vec<String>,
+    workers: usize,
+    deadline: Duration,
+) -> Vec<(String, anyhow::Result<ConnectionCheck>)> {
+    let started = Instant::now();
+    let sign_in = RunSignIn::several();
+    let first = req.domain.trim().to_string();
+    let mut home_leg = req.writing_to(PathBuf::from("connection-check"));
+    home_leg.domain = first.clone();
+    let home = if read_trusts {
+        crate::test_connection_reading_trusts(&home_leg, &sign_in)
+    } else {
+        crate::test_connection_with(&home_leg, &sign_in)
+    };
+    drop(home_leg);
+    let check = match home {
+        Ok(c) => c,
+        Err(e) => return vec![(first, Err(e))],
+    };
+    let domains = run_domains(req, &pick(&check));
+    let signed_in_as = check.bound_as.clone();
+    let mut out: Vec<(String, anyhow::Result<ConnectionCheck>)> = vec![(first, Ok(check))];
+    if domains.len() <= 1 {
+        return out;
+    }
+    // Each leg made here, so a thread owns its own (and its copy of the
+    // password, zeroed when it ends).
+    let queue: Vec<(usize, Option<CollectRequest>)> = (1..domains.len())
+        .map(|i| {
+            if needs_first_ticket(req, i, &sign_in) {
+                (i, None)
+            } else {
+                let mut leg = legs(req, &domains, signed_in_as.as_deref(), i);
+                leg.output_dir = PathBuf::from("connection-check");
+                (i, Some(leg))
+            }
+        })
+        .collect();
+    let queue = std::sync::Arc::new(std::sync::Mutex::new(queue));
+    let (tx, rx) = std::sync::mpsc::channel();
+    for _ in 0..workers.clamp(1, domains.len() - 1) {
+        let (queue, tx, sign_in) = (queue.clone(), tx.clone(), sign_in.clone());
+        std::thread::spawn(move || loop {
+            let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            let Some((i, leg)) = next else { break };
+            let r = match leg {
+                Some(leg) => crate::test_connection_with(&leg, &sign_in),
+                None => Err(no_first_ticket()),
+            };
+            if tx.send((i, r)).is_err() {
+                break;
+            }
+        });
+    }
+    drop(tx);
+    let mut got: Vec<Option<anyhow::Result<ConnectionCheck>>> =
+        (0..domains.len()).map(|_| None).collect();
+    let mut left = domains.len() - 1;
+    while left > 0 {
+        let wait = deadline.saturating_sub(started.elapsed());
+        match rx.recv_timeout(wait) {
+            Ok((i, r)) => {
+                got[i] = Some(r);
+                left -= 1;
+            }
+            Err(_) => break,
+        }
+    }
+    for (i, d) in domains.iter().enumerate().skip(1) {
+        let r = got[i]
+            .take()
+            .unwrap_or_else(|| Err(ConnectionError::settings(NOT_IN_TIME).into()));
+        out.push((d.clone(), r));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -832,6 +924,57 @@ mod tests {
         );
         assert_eq!(r.table_reason().as_deref(), Some(short.as_str()));
         assert_eq!(r.saved_failure().unwrap().0, short);
+    }
+
+    /// The Trusted domains step's checks: the first domain once, then the
+    /// picked domains in order, each once; at the deadline, the ones still
+    /// running say so. A first domain that fails is all there is.
+    #[cfg(windows)]
+    #[test]
+    fn the_steps_checks_run_side_by_side_until_the_deadline() {
+        let mut r = CollectRequest::new("contoso.local", "out");
+        r.method = crate::Method::External {
+            program: std::env::current_exe().unwrap(),
+            kind: crate::ExternalKind::SharpHound,
+        };
+        let picked = |_: &ConnectionCheck| {
+            vec![
+                "a.contoso.local".to_string(),
+                "B.contoso.local".into(),
+                "contoso.local".into(),
+                "b.contoso.local".into(),
+                "c.contoso.local".into(),
+            ]
+        };
+        let got = test_domains_then(&r, true, &picked, 2, Duration::from_secs(60));
+        let names: Vec<&str> = got.iter().map(|(d, _)| d.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "contoso.local",
+                "a.contoso.local",
+                "B.contoso.local",
+                "c.contoso.local"
+            ]
+        );
+        assert!(got.iter().all(|(_, r)| r.is_ok()), "{got:?}");
+        // No time at all: each is answered, or said to be too slow.
+        let got = test_domains_then(&r, false, &picked, 1, Duration::ZERO);
+        assert_eq!(got.len(), 4);
+        for (_, r) in &got[1..] {
+            if let Err(e) = r {
+                assert_eq!(short_reason(e).0, NOT_IN_TIME);
+            }
+        }
+        // The first domain fails (SharpHound takes no password): nothing
+        // is picked.
+        r.auth = Auth::Password {
+            user: "svc".into(),
+            password: Secret::new("Pw-Then-1"),
+        };
+        let got = test_domains_then(&r, true, &picked, 2, Duration::from_secs(60));
+        assert_eq!(got.len(), 1);
+        assert!(got[0].1.is_err());
     }
 
     #[test]

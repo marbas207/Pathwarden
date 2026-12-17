@@ -1,10 +1,12 @@
 //! The Collect wizard: collect from Active Directory, then analyze, without
 //! the command line.
 //!
-//! The wizard is one page (`/collect`); its steps (where, who, how deep,
-//! check, collect) are shown one at a time by `assets/collect.js`. The
-//! password never leaves the browser except in the body of the two POSTs
-//! that need it (`/api/collect/test` and `/api/collect/start`), where it is
+//! The wizard is one page (`/collect`); its steps (where, who, trusted
+//! domains, how deep, check, collect) are shown one at a time by
+//! `assets/collect.js`. The password never leaves the browser except in the
+//! body of the POSTs that need it (`/api/collect/trusts`,
+//! `/api/collect/trusts/sign-in`, `/api/collect/test` and
+//! `/api/collect/start`), where it is
 //! read straight into a [`Secret`] and dropped (zeroed) as soon as the check
 //! or the collection ends. It is never stored, logged, echoed back or put in
 //! job state or a URL.
@@ -21,6 +23,7 @@
 
 mod detect;
 mod schedule;
+mod trusts;
 mod view;
 
 use std::path::{Path, PathBuf};
@@ -46,6 +49,17 @@ use crate::secret_json::SecretJson;
 use crate::server::Shared;
 use crate::workspace::{self, CollectionInfo, RunSummary, Workspace};
 
+pub use trusts::{
+    cli_lines as trusts_cli_lines, last_run, live_checks, read as read_trusts,
+    sign_in_to as sign_in_to_trusted, LastRun, Offered, TrustChecks, TrustsAnswer, MAYBE_LINE,
+};
+
+/// The key a domain is known by: its name, lower case, without the
+/// trailing dot.
+pub fn domain_key(domain: &str) -> String {
+    domain.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
 pub use schedule::{
     plain_text, Block as ScheduleBlock, Params as ScheduleParams, Spec as ScheduleSpec,
     Step as ScheduleStep, Target,
@@ -61,7 +75,8 @@ pub fn routes() -> Router<Shared> {
     Router::new()
         .route("/collect", get(page))
         .route("/api/collect/test", post(test))
-        .route("/api/collect/trusted", get(trusted))
+        .route("/api/collect/trusts", post(trusts_step))
+        .route("/api/collect/trusts/sign-in", post(trusts_sign_in))
         .route("/api/collect/start", post(start))
         .route(
             "/api/collect/also",
@@ -178,6 +193,9 @@ pub struct CollectForm {
     /// trusted domain to host, as `--server DOMAIN=HOST`. Blank, or
     /// for a domain not ticked: found through DNS.
     pub trusted_servers: std::collections::BTreeMap<String, String>,
+    /// Reading the trusts again ([`trusts::read`]): the trusted domains
+    /// the page had ticked (or a link's), to tick again where they can be.
+    pub ticked: Option<Vec<String>>,
     /// Go on with a read of the domain that stopped, when it can be;
     /// otherwise it starts over.
     pub resume: bool,
@@ -205,7 +223,7 @@ pub fn trusted_names(form: &CollectForm) -> Result<Vec<String>, FieldError> {
         }
         if !host_like(&t) || !t.contains('.') {
             return Err(FieldError::new(
-                1,
+                3,
                 "trusted",
                 format!("{t} isn't a domain name Pathwarden can connect to."),
             ));
@@ -214,7 +232,7 @@ pub fn trusted_names(form: &CollectForm) -> Result<Vec<String>, FieldError> {
     }
     if out.len() > MAX_TRUSTED {
         return Err(FieldError::new(
-            1,
+            3,
             "trusted",
             format!("Pick at most {MAX_TRUSTED} trusted domains for one run."),
         ));
@@ -239,7 +257,7 @@ pub fn trusted_servers(
         }
         pairs.push((Some(d), h.clone()));
     }
-    let field = |message: String| FieldError::new(1, "trusted", message);
+    let field = |message: String| FieldError::new(3, "trusted", message);
     let domain_of = |i: usize| pairs[i].0.clone().unwrap_or_default();
     match pathwarden_collect::named_servers(&form.domain, &pairs) {
         Ok((_, servers)) => Ok(servers),
@@ -262,44 +280,35 @@ pub fn trusted_servers(
     }
 }
 
-/// The form's ticked trusted domains, kept only where the trusts of the
-/// domain's last run list them and they can be collected: what the
-/// page offers ([`trusted_for`], as `/api/collect/trusted` answers), so a
-/// request can't add a domain the page never showed. `known` is that
-/// answer; `None` (no run lists the domain's trusts) keeps none.
-pub fn keep_known_trusted(form: &mut CollectForm, known: Option<&TrustedFrom>) {
-    let offered: Vec<&str> = known
-        .map(|k| {
-            k.domains
-                .iter()
-                .filter(|t| t.pick != pathwarden_core::forest::Pick::Off)
-                .map(|t| t.name.as_str())
-                .collect()
-        })
-        .unwrap_or_default();
-    form.trusted.retain(|t| {
+/// Whether every ticked trusted domain of the form is one the last read
+/// of the domain's trusts offered ([`trusts::read`], as the Trusted
+/// domains step shows it), so a request can't add a domain the page never
+/// showed. `offered`: that read's domains that can be collected.
+pub fn all_offered(form: &CollectForm, offered: &[String]) -> bool {
+    form.trusted.iter().all(|t| {
         let t = t.trim().trim_end_matches('.');
-        offered.iter().any(|o| o.eq_ignore_ascii_case(t))
-    });
+        t.is_empty() || offered.iter().any(|o| o.eq_ignore_ascii_case(t))
+    })
 }
 
-/// The trusts the page lists for `domain`: [`trusted_for`] over the
-/// current environment's runs, then every other's, as
-/// `/api/collect/trusted` reads them.
-fn known_trusted(st: &Shared, domain: &str) -> Option<TrustedFrom> {
-    let env_ws = st.ws();
-    let mut runs = env_ws.runs();
-    runs.extend(st.workspace.all_runs());
-    trusted_for(&env_ws, &runs, domain)
-}
-
-/// [`known_trusted`], read off the server thread.
-async fn known_trusted_off_thread(st: &Shared, domain: &str) -> Option<TrustedFrom> {
-    let (st, domain) = (st.clone(), domain.to_string());
-    tokio::task::spawn_blocking(move || known_trusted(&st, &domain))
-        .await
-        .ok()
-        .flatten()
+/// [`all_offered`] with what this browser session's last read of the
+/// form's domain offered. A ticked domain that read didn't offer, or no
+/// read at all (Pathwarden was restarted since, or another domain was
+/// read), is never dropped silently: the trusts are read again from the
+/// Who step.
+fn check_offered(st: &Shared, session: &str, form: &CollectForm) -> Result<(), FieldError> {
+    if form.trusted.is_empty() {
+        return Ok(());
+    }
+    match st.jobs.offered_trusts(session, &form.domain) {
+        Some(offered) if all_offered(form, &offered) => Ok(()),
+        _ => Err(FieldError::new(
+            2,
+            "auth",
+            "Pathwarden has to read this domain's trusts again before it collects them. \
+             Choose Next on this step.",
+        )),
+    }
 }
 
 /// Where a domain's trusted domains come from: the newest run that
@@ -465,7 +474,7 @@ pub fn build_request(form: CollectForm, output_dir: PathBuf) -> Result<CollectRe
         Collector::Builtin => {
             if !BUILTIN {
                 return Err(FieldError::new(
-                    3,
+                    4,
                     "collector",
                     Problem::NoBuiltin.explain(),
                 ));
@@ -487,7 +496,7 @@ pub fn build_request(form: CollectForm, output_dir: PathBuf) -> Result<CollectRe
             }
             if form.depth == Depth::Full && !password {
                 return Err(FieldError::new(
-                    3,
+                    4,
                     "collector",
                     "A Full collection with the built-in collector needs a user and password. \
                      Use SharpHound, or enter one in step 2.",
@@ -498,14 +507,14 @@ pub fn build_request(form: CollectForm, output_dir: PathBuf) -> Result<CollectRe
         Collector::Sharphound => {
             if !cfg!(windows) {
                 return Err(FieldError::new(
-                    3,
+                    4,
                     "collector",
                     "SharpHound runs on Windows only.",
                 ));
             }
             if password {
                 return Err(FieldError::new(
-                    3,
+                    4,
                     "collector",
                     "SharpHound runs as your Windows account only. Choose \"Use my Windows \
                      account\" in step 2, or the built-in collector.",
@@ -514,7 +523,7 @@ pub fn build_request(form: CollectForm, output_dir: PathBuf) -> Result<CollectRe
             let raw = clean_path(&form.sharphound);
             if raw.is_empty() {
                 return Err(FieldError::new(
-                    3,
+                    4,
                     "sharphound",
                     "Enter where SharpHound.exe is, like C:\\Tools\\SharpHound.exe.",
                 ));
@@ -524,7 +533,7 @@ pub fn build_request(form: CollectForm, output_dir: PathBuf) -> Result<CollectRe
             // (and on a mapped network drive the program comes from it).
             if crate::security::is_remote_path(raw) {
                 return Err(FieldError::new(
-                    3,
+                    4,
                     "sharphound",
                     "That is a network path. Copy SharpHound.exe to this computer and enter \
                      its local path.",
@@ -533,7 +542,7 @@ pub fn build_request(form: CollectForm, output_dir: PathBuf) -> Result<CollectRe
             let program = PathBuf::from(raw);
             if !program.is_absolute() {
                 return Err(FieldError::new(
-                    3,
+                    4,
                     "sharphound",
                     "Enter the full path, starting with the drive, like \
                      C:\\Tools\\SharpHound.exe.",
@@ -543,14 +552,14 @@ pub fn build_request(form: CollectForm, output_dir: PathBuf) -> Result<CollectRe
                 Ok(m) if m.is_file() => {}
                 Ok(_) => {
                     return Err(FieldError::new(
-                        3,
+                        4,
                         "sharphound",
                         format!("{raw} is a folder. Enter the path of SharpHound.exe itself."),
                     ))
                 }
                 Err(_) => {
                     return Err(FieldError::new(
-                        3,
+                        4,
                         "sharphound",
                         format!("Nothing found at {raw}. Check the path and try again."),
                     ))
@@ -1139,33 +1148,6 @@ async fn page(State(st): State<Shared>, Query(q): Query<PageQuery>) -> Html<Stri
     Html(view::wizard(&ctx, &detected, st.keep_uploads, job, &pre))
 }
 
-#[derive(Deserialize)]
-struct TrustedQuery {
-    #[serde(default)]
-    domain: String,
-}
-
-/// The trusted domains the Collect page lists for a domain, from the
-/// newest run that collected it, in any environment.
-async fn trusted(State(st): State<Shared>, Query(q): Query<TrustedQuery>) -> Response {
-    let found = tokio::task::spawn_blocking(move || {
-        // The current environment's runs first, then every other's.
-        known_trusted(&st, &q.domain)
-    })
-    .await
-    .ok()
-    .flatten();
-    match found {
-        Some(f) => Json(serde_json::json!({
-            "from": f.domain,
-            "env": f.env,
-            "domains": f.domains,
-        }))
-        .into_response(),
-        None => Json(serde_json::json!({ "domains": [] })).into_response(),
-    }
-}
-
 /// A run's "Collect them": the Collect page with its domain, and the
 /// domains it left out ticked.
 async fn collect_again(State(st): State<Shared>, UrlPath(id): UrlPath<String>) -> Response {
@@ -1237,7 +1219,7 @@ fn problem_step(p: Problem) -> u8 {
         | Problem::CertificateExpired
         | Problem::NoTicket
         | Problem::Tls => 2,
-        Problem::NoBuiltin | Problem::Settings | Problem::Other => 3,
+        Problem::NoBuiltin | Problem::Settings | Problem::Other => 4,
     }
 }
 
@@ -1315,10 +1297,13 @@ fn unchecked_lines(check: &ConnectionCheck, full: bool, kerberos_only: bool) -> 
     lines
 }
 
-async fn test(State(st): State<Shared>, SecretJson(mut form): SecretJson<CollectForm>) -> Response {
-    if !form.trusted.is_empty() {
-        let known = known_trusted_off_thread(&st, &form.domain).await;
-        keep_known_trusted(&mut form, known.as_ref());
+async fn test(
+    State(st): State<Shared>,
+    headers: axum::http::HeaderMap,
+    SecretJson(form): SecretJson<CollectForm>,
+) -> Response {
+    if let Err(e) = check_offered(&st, &crate::security::session_tag(&st, &headers), &form) {
+        return e.response();
     }
     let full = form.depth == Depth::Full;
     let trusted = match trusted_names(&form) {
@@ -1368,30 +1353,199 @@ async fn test(State(st): State<Shared>, SecretJson(mut form): SecretJson<Collect
             }))
             .into_response()
         }
-        Ok(Err(e)) => {
-            let (problem, detail, headline) = match e.downcast_ref::<ConnectionError>() {
-                Some(ce) => (ce.problem, ce.detail.clone(), ce.headline.clone()),
-                None => (Problem::Other, format!("{e:#}"), None),
-            };
-            let error = match (headline, problem) {
-                (Some(h), _) => h,
-                (None, Problem::Settings) => capitalize(&detail),
-                (None, p) => p.explain().to_string(),
-            };
-            (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(serde_json::json!({
-                    "error": error,
-                    "detail": if problem == Problem::Settings { String::new() } else { detail },
-                    "step": problem_step(problem),
-                    "dns": problem == Problem::Dns,
-                })),
-            )
-                .into_response()
-        }
+        Ok(Err(e)) => connection_failed(&e, None),
         Err(_) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "The check stopped. Try again.",
+        ),
+    }
+}
+
+/// A check that failed, for the page: the problem in plain words, the
+/// detail behind it, the step to fix it in and, given `fields` (whether a
+/// domain controller was named, whether a password signs in), the field.
+fn connection_failed(e: &anyhow::Error, fields: Option<(bool, bool)>) -> Response {
+    let (problem, detail, headline) = match e.downcast_ref::<ConnectionError>() {
+        Some(ce) => (ce.problem, ce.detail.clone(), ce.headline.clone()),
+        None => (Problem::Other, format!("{e:#}"), None),
+    };
+    let error = match (headline, problem) {
+        (Some(h), _) => h,
+        (None, Problem::Settings) => capitalize(&detail),
+        (None, p) => p.explain().to_string(),
+    };
+    let mut body = serde_json::json!({
+        "error": error,
+        "detail": if problem == Problem::Settings { String::new() } else { detail },
+        "step": problem_step(problem),
+        "dns": problem == Problem::Dns,
+    });
+    if let Some((server, password)) = fields {
+        // The Trusted domains step is read from the Who step: a problem of
+        // a later step is said there too.
+        let step = problem_step(problem).min(2);
+        body["step"] = step.into();
+        body["field"] = problem_field(problem, server, password).into();
+    }
+    (StatusCode::UNPROCESSABLE_ENTITY, Json(body)).into_response()
+}
+
+/// The field to show a connection problem at: the domain or its domain
+/// controller (step 1), else the sign-in's (step 2).
+fn problem_field(p: Problem, server: bool, password: bool) -> &'static str {
+    match (problem_step(p), p) {
+        (1, _) if server => "server",
+        (1, _) => "domain",
+        (_, Problem::Credentials) if password => "password",
+        (
+            _,
+            Problem::SigningRequired
+            | Problem::CertificateUntrusted
+            | Problem::CertificateExpired
+            | Problem::Tls,
+        ) => "ldaps",
+        _ => "auth",
+    }
+}
+
+/// The Trusted domains step: `/api/collect/trusts` signs in to the domain
+/// with the wizard's answers, reads its trusts and signs in to the
+/// domains it ticks ([`trusts::read`]). Answers [`TrustsAnswer`]; what it
+/// offers is kept, for what Check and Start may collect.
+async fn trusts_step(
+    State(st): State<Shared>,
+    headers: axum::http::HeaderMap,
+    SecretJson(mut form): SecretJson<CollectForm>,
+) -> Response {
+    let session = crate::security::session_tag(&st, &headers);
+    let domain = domain_key(&form.domain);
+    // The directory is read by the built-in collector, whatever collects.
+    form.collector = Collector::Builtin;
+    form.depth = Depth::Quick;
+    // A domain controller typed for a trusted domain is used for it.
+    form.trusted = form.trusted_servers.keys().cloned().collect();
+    let keep: Option<Vec<String>> = form.ticked.take().map(|k| {
+        k.into_iter()
+            .map(|d| domain_key(&d))
+            .filter(|d| !d.is_empty())
+            .take(MAX_TRUSTED)
+            .collect()
+    });
+    if !BUILTIN {
+        return Json(TrustsAnswer {
+            unread: Some(trusts::unread_words(&domain, trusts::NO_READER)),
+            domain,
+            server: None,
+            again: false,
+            note: None,
+            domains: Vec::new(),
+        })
+        .into_response();
+    }
+    let fields = (
+        form.server.as_deref().is_some_and(|s| !s.trim().is_empty()),
+        form.auth == AuthChoice::Password,
+    );
+    let req = match build_request(form, PathBuf::from("connection-check")) {
+        Ok(r) => r,
+        Err(e) => return e.response(),
+    };
+    let last = {
+        let (st, domain) = (st.clone(), domain.clone());
+        tokio::task::spawn_blocking(move || {
+            let ws = st.ws();
+            let mut runs = ws.runs();
+            runs.extend(st.workspace.all_runs());
+            trusts::last_run(&ws, &runs, &domain)
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+    let Some(slot) = CheckSlot::take(&st.jobs) else {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "A connection check is already running. Wait for it to finish.",
+        );
+    };
+    let checks = st.jobs.trust_checks();
+    let done = tokio::task::spawn_blocking(move || {
+        let a = trusts::read(&req, checks, last.as_ref(), true, keep.as_deref());
+        drop(req);
+        drop(slot);
+        a
+    })
+    .await;
+    match done {
+        Ok(Ok(a)) => {
+            st.jobs.offer_trusts(&session, &domain, a.offered_names());
+            Json(a).into_response()
+        }
+        Ok(Err(e)) => connection_failed(&e, Some(fields)),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Reading the trusted domains stopped. Try again.",
+        ),
+    }
+}
+
+/// A domain ticked on the Trusted domains step: `/api/collect/trusts/sign-in`
+/// signs in to it (the form's one trusted domain) as a run would, and
+/// answers `{name, signed_in, line, detail}`. Only a domain the step
+/// offered.
+async fn trusts_sign_in(
+    State(st): State<Shared>,
+    headers: axum::http::HeaderMap,
+    SecretJson(mut form): SecretJson<CollectForm>,
+) -> Response {
+    let session = crate::security::session_tag(&st, &headers);
+    let name = match form.trusted.as_slice() {
+        [one] => domain_key(one),
+        _ => return json_error(StatusCode::BAD_REQUEST, "Name one trusted domain."),
+    };
+    let offered = st
+        .jobs
+        .offered_trusts(&session, &form.domain)
+        .unwrap_or_default();
+    if !offered.iter().any(|o| o.eq_ignore_ascii_case(&name)) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Pathwarden didn't find this trust on the domain. Read the trusts again from the \
+             Who step.",
+        );
+    }
+    form.collector = Collector::Builtin;
+    form.depth = Depth::Quick;
+    let req = match build_request(form, PathBuf::from("connection-check")) {
+        Ok(r) => r,
+        Err(e) => return e.response(),
+    };
+    let Some(slot) = CheckSlot::take(&st.jobs) else {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "A connection check is already running. Wait for it to finish.",
+        );
+    };
+    let checks = st.jobs.trust_checks();
+    let who = name.clone();
+    let done = tokio::task::spawn_blocking(move || {
+        let r = trusts::sign_in_to(&req, checks, &who);
+        drop(req);
+        drop(slot);
+        r
+    })
+    .await;
+    match done {
+        Ok((signed_in, line, detail)) => Json(serde_json::json!({
+            "name": name,
+            "signed_in": signed_in,
+            "line": line,
+            "detail": detail,
+        }))
+        .into_response(),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "The sign-in stopped. Try again.",
         ),
     }
 }
@@ -1448,14 +1602,14 @@ fn busy() -> Response {
 
 async fn start(
     State(st): State<Shared>,
+    headers: axum::http::HeaderMap,
     SecretJson(mut form): SecretJson<CollectForm>,
 ) -> Response {
     if st.jobs.running().is_some() {
         return busy();
     }
-    if !form.trusted.is_empty() {
-        let known = known_trusted_off_thread(&st, &form.domain).await;
-        keep_known_trusted(&mut form, known.as_ref());
+    if let Err(e) = check_offered(&st, &crate::security::session_tag(&st, &headers), &form) {
+        return e.response();
     }
     let id = workspace::new_run_id(analyze::now());
     let out = st.ws().uploads_dir().join(&id);
@@ -2202,7 +2356,7 @@ mod tests {
         f.trusted = vec!["fabrikam.com".into()];
         f.trusted_servers = [("fabrikam.com".to_string(), "dc01 --evil".to_string())].into();
         let e = build_request(f, "o".into()).unwrap_err();
-        assert_eq!((e.step, e.field), (1, "trusted"));
+        assert_eq!((e.step, e.field), (3, "trusted"));
         assert_eq!(
             e.message,
             "FABRIKAM.COM's domain controller doesn't look like a computer name. Use its full \
@@ -2222,39 +2376,30 @@ mod tests {
         }
     }
 
-    /// A request keeps only the trusted domains the page offers for
-    /// the domain (the trusts of its last run, not greyed); none without a
-    /// run.
+    /// A request may tick only the trusted domains the last read of the
+    /// domain's trusts offered; one it didn't offer refuses the request.
     #[test]
-    fn only_offered_trusted_domains_are_kept() {
-        use pathwarden_core::forest::{Pick, TrustedDomain};
-        let td = |name: &str, pick: Pick| TrustedDomain {
-            name: name.into(),
-            chip: String::new(),
-            pick,
-            why: None,
-        };
-        let known = TrustedFrom {
-            run: "r".into(),
-            domain: "CONTOSO.LOCAL".into(),
-            env: "Contoso".into(),
-            domains: vec![
-                td("CHILD.CONTOSO.LOCAL", Pick::On),
-                td("FABRIKAM.COM", Pick::Maybe),
-                td("NORTHWIND.COM", Pick::Off),
-            ],
-        };
+    fn only_offered_trusted_domains_are_accepted() {
+        let offered = vec!["child.contoso.local".to_string(), "fabrikam.com".into()];
         let mut f = form("contoso.local");
-        f.trusted = vec![
-            "child.contoso.local.".into(),
-            "fabrikam.com".into(),
-            "northwind.com".into(),
-            "evil.example".into(),
-        ];
-        keep_known_trusted(&mut f, Some(&known));
-        assert_eq!(f.trusted, ["child.contoso.local.", "fabrikam.com"]);
-        keep_known_trusted(&mut f, None);
-        assert!(f.trusted.is_empty());
+        f.trusted = vec!["child.contoso.local.".into(), "FABRIKAM.COM".into()];
+        assert!(all_offered(&f, &offered));
+        assert!(!all_offered(&f, &[]));
+        f.trusted.push("evil.example".into());
+        assert!(!all_offered(&f, &offered));
+    }
+
+    /// A problem found while reading the trusts is shown on the Who step,
+    /// at the field to fix.
+    #[test]
+    fn trust_read_problems_name_their_field() {
+        assert_eq!(problem_field(Problem::Dns, false, true), "domain");
+        assert_eq!(problem_field(Problem::Timeout, true, true), "server");
+        assert_eq!(problem_field(Problem::Credentials, false, true), "password");
+        assert_eq!(problem_field(Problem::Credentials, false, false), "auth");
+        assert_eq!(problem_field(Problem::Tls, false, true), "ldaps");
+        assert_eq!(problem_field(Problem::Other, false, true), "auth");
+        assert_eq!(problem_step(Problem::Other), 4);
     }
 
     #[test]
@@ -2455,7 +2600,7 @@ mod tests {
             let mut f = form("contoso.local");
             f.trusted = vec![bad.into()];
             let e = trusted_names(&f).unwrap_err();
-            assert_eq!((e.step, e.field), (1, "trusted"), "{bad}");
+            assert_eq!((e.step, e.field), (3, "trusted"), "{bad}");
         }
         let mut f = form("contoso.local");
         f.trusted = (0..=MAX_TRUSTED).map(|i| format!("d{i}.com")).collect();

@@ -210,6 +210,14 @@ pub struct Jobs {
     logs_dir: Mutex<Option<PathBuf>>,
     /// The log of each job still running, by job.
     logs: Mutex<HashMap<String, Arc<JobLog>>>,
+    /// The trusted domains the Collect page's last read of each domain's
+    /// trusts offered, by browser session and domain (lower case): what a
+    /// request may tick ([`crate::collect::all_offered`]).
+    trusts_offered: Mutex<HashMap<String, Vec<String>>>,
+    /// What runs the connection checks of the Trusted domains step, when
+    /// not [`pathwarden_collect::test_domains`] (tests, with no domain
+    /// controller to reach).
+    trust_checks: Mutex<Option<crate::collect::TrustChecks>>,
 }
 
 /// Other collectors' files uploaded on the Collect page, kept until
@@ -281,6 +289,43 @@ impl JobSpec {
 }
 
 impl Jobs {
+    /// Keeps what a read of `domain`'s trusts offered to the browser
+    /// session `session` ([`crate::security::session_tag`]).
+    pub fn offer_trusts(&self, session: &str, domain: &str, offered: Vec<String>) {
+        self.trusts_offered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                format!("{session}|{}", crate::collect::domain_key(domain)),
+                offered,
+            );
+    }
+
+    /// What the session's last read of `domain`'s trusts offered, if one
+    /// was made.
+    pub fn offered_trusts(&self, session: &str, domain: &str) -> Option<Vec<String>> {
+        self.trusts_offered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&format!("{session}|{}", crate::collect::domain_key(domain)))
+            .cloned()
+    }
+
+    /// Runs the Trusted domains step's checks with `checks` instead of
+    /// contacting domain controllers. For tests.
+    #[doc(hidden)]
+    pub fn set_trust_checks(&self, checks: crate::collect::TrustChecks) {
+        *self.trust_checks.lock().unwrap_or_else(|e| e.into_inner()) = Some(checks);
+    }
+
+    /// What runs the Trusted domains step's checks.
+    pub fn trust_checks(&self) -> crate::collect::TrustChecks {
+        self.trust_checks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or(crate::collect::live_checks)
+    }
+
     /// The logs folder jobs write their logs to.
     pub fn logs_dir(&self) -> Option<PathBuf> {
         self.logs_dir

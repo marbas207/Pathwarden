@@ -17,6 +17,9 @@
 use serde::Serialize;
 
 use super::{DomainRole, ForestMap, TrustEdge};
+use crate::graph::AdGraph;
+use crate::ingest::{IngestStats, TrustInfo};
+use crate::model::{EdgeKind, NodeKind};
 
 /// Whether a trusted domain is ticked, offered or can't be collected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -84,6 +87,89 @@ pub fn readable(choices: &[TrustedDomain]) -> Vec<String> {
         .filter(|t| t.pick == Pick::On)
         .map(|t| t.name.clone())
         .collect()
+}
+
+/// A domain's own trusts, as its directory lists them when Pathwarden reads
+/// it before collecting (the Collect page's Trusted domains step,
+/// `pathwarden collect --trusted`): its `trustedDomain` objects and its
+/// forest's domains (the `crossRef` objects of the partitions container).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DirectoryTrusts {
+    /// The domain read, as its directory names it (upper case).
+    pub domain: String,
+    /// Its SID, empty when it couldn't be read.
+    pub sid: String,
+    /// Its forest's domains by DNS name; it may be among them.
+    pub forest: Vec<String>,
+    /// Its `trustedDomain` objects, as a collection of it records them
+    /// ([`TrustInfo::from_raw`]).
+    pub records: Vec<TrustInfo>,
+}
+
+/// The forest map a collection of the domain alone would give for its
+/// trusts: its trust records, and its forest's other domains joined to it
+/// as a collection of them would join them. Built by [`super::forest_map`]
+/// itself, so [`trusted_domains`] decides as it does for a run.
+pub fn directory_map(t: &DirectoryTrusts) -> ForestMap {
+    let mut g = AdGraph::default();
+    let home_id = if t.sid.is_empty() {
+        t.domain.to_ascii_uppercase()
+    } else {
+        t.sid.clone()
+    };
+    let home = g.ensure(&home_id, NodeKind::Domain);
+    {
+        let n = g.node_mut(home);
+        n.name = t.domain.to_ascii_uppercase();
+        n.domain = Some(n.name.clone());
+        n.placeholder = false;
+    }
+    let mut stats = IngestStats::default();
+    for r in &t.records {
+        let target = g.ensure(&r.target_sid, NodeKind::Domain);
+        if !r.target.is_empty() && g.node(target).placeholder {
+            let n = g.node_mut(target);
+            n.name = r.target.to_ascii_uppercase();
+            n.domain = Some(n.name.clone());
+        }
+        if r.is_same_forest() {
+            g.add_edge(home, target, EdgeKind::SameForestTrust);
+            g.add_edge(target, home, EdgeKind::SameForestTrust);
+        } else {
+            g.add_edge(home, target, EdgeKind::CrossForestTrust);
+        }
+        let mut r = r.clone();
+        r.source = g.node(home).name.clone();
+        r.source_sid = g.node(home).id.clone();
+        r.target = g.node(target).name.clone();
+        stats.trusts.push(r);
+    }
+    for name in &t.forest {
+        let name = name.trim().trim_end_matches('.').to_ascii_uppercase();
+        if name.is_empty() || name == g.node(home).name {
+            continue;
+        }
+        let known = g
+            .nodes()
+            .find(|(_, n)| n.kind == NodeKind::Domain && n.name.eq_ignore_ascii_case(&name))
+            .map(|(ix, _)| ix);
+        let ix = known.unwrap_or_else(|| {
+            let ix = g.ensure(&name, NodeKind::Domain);
+            let n = g.node_mut(ix);
+            n.name = name.clone();
+            n.domain = Some(name.clone());
+            ix
+        });
+        // Every domain of a forest trusts every other.
+        g.add_edge(home, ix, EdgeKind::SameForestTrust);
+        g.add_edge(ix, home, EdgeKind::SameForestTrust);
+    }
+    super::forest_map(&g, &stats, &crate::analysis::Relevance::new(&g, 0, 90))
+}
+
+/// [`trusted_domains`] for the domain its directory was read for.
+pub fn trusted_in_directory(t: &DirectoryTrusts) -> Vec<TrustedDomain> {
+    trusted_domains(&directory_map(t), &t.domain)
 }
 
 fn is_sid(name: &str) -> bool {
@@ -433,6 +519,60 @@ mod tests {
             pick("TAILSPIN.COM").why.as_deref(),
             Some("Its trust is with CONTOSO.LOCAL, not with your domain.")
         );
+    }
+
+    /// The trusts read from the domain's own directory, with no run:
+    /// the same list, chips and reasons as from a run of the domain, and
+    /// the forest's other domains offered too.
+    #[test]
+    fn a_directory_read_gives_what_a_run_gives() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/trusts/contoso_domains.json");
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let domain = &json["data"][0];
+        let sid = domain["ObjectIdentifier"].as_str().unwrap();
+        let records: Vec<TrustInfo> = domain["Trusts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| {
+                let raw: crate::ingest::raw::RawTrust = serde_json::from_value(t.clone()).unwrap();
+                TrustInfo::from_raw("CONTOSO.LOCAL", sid, &raw).unwrap()
+            })
+            .collect();
+        let read = DirectoryTrusts {
+            domain: "CONTOSO.LOCAL".into(),
+            sid: sid.into(),
+            forest: vec!["contoso.local".into(), "child.contoso.local".into()],
+            records,
+        };
+        let run = trusted_domains(&map_of("trusts"), "contoso.local");
+        assert_eq!(trusted_in_directory(&read), run);
+
+        // A domain of the forest no trust of its own names: offered, as
+        // every domain of a forest trusts every other.
+        let mut wider = read.clone();
+        wider.forest.push("eu.child.contoso.local".into());
+        let got = trusted_in_directory(&wider);
+        let eu = got
+            .iter()
+            .find(|t| t.name == "EU.CHILD.CONTOSO.LOCAL")
+            .expect("offered");
+        assert_eq!(
+            (eu.pick, eu.chip.as_str()),
+            (Pick::On, "Child domain · same forest")
+        );
+        assert_eq!(got.len(), run.len() + 1);
+
+        // No trust and a forest of one: nothing to offer.
+        let alone = DirectoryTrusts {
+            domain: "CONTOSO.LOCAL".into(),
+            sid: sid.into(),
+            forest: vec!["CONTOSO.LOCAL".into()],
+            records: Vec::new(),
+        };
+        assert!(trusted_in_directory(&alone).is_empty());
     }
 
     /// Sets how `trusting`'s side records the trust's way into it, as when

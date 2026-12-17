@@ -265,7 +265,7 @@ div.log pre { margin: 0; max-height: 320px; overflow: auto; padding: 12px 14px; 
 .code pre { margin: 0; padding: 14px 16px; border-radius: 0; background: transparent; max-height: 560px; overflow: auto; font: 0.8rem/1.55 var(--mono); }
 .code pre code { font: inherit; white-space: pre; overflow-wrap: normal; }
 
-/* ---- Trusted domains (#121): step 1's list, the confirmation, each domain's progress */
+/* ---- Trusted domains (#121, #23): step 3's list, the confirmation, each domain's progress */
 .td-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
 .td-head legend { float: left; padding: 0; font-weight: 650; font-size: 0.92rem; color: var(--ink); }
 .td-count { color: var(--muted); font-size: 0.86rem; font-variant-numeric: tabular-nums; }
@@ -283,6 +283,16 @@ div.log pre { margin: 0; max-height: 320px; overflow: auto; padding: 12px 14px; 
 .td-list li.off .td-why { color: var(--muted); }
 .td-why .ic { width: 14px; height: 14px; vertical-align: -2px; margin-right: 4px; color: var(--warn); }
 .td-auth { margin: 8px 0 0; }
+/* A trust the domain's last run didn't have (#23). */
+.td-new { color: var(--accent); font-weight: 600; }
+.td-why.wait { color: var(--muted); }
+/* The domain's trusts couldn't be read (#23). */
+.td-unread { display: flex; gap: 10px; align-items: flex-start; margin: 4px 0 0; padding: 12px 14px; border-radius: 12px;
+  background: color-mix(in srgb, var(--warn) 12%, var(--card)); border: 1px solid color-mix(in srgb, var(--warn) 35%, var(--line)); }
+.td-unread[hidden] { display: none; }
+.td-unread .ic { width: 18px; height: 18px; color: var(--warn); flex: none; margin-top: 2px; }
+/* A step passed over, with why under its label ("None"). */
+.sp-note { display: block; color: var(--muted); font-weight: 500; font-size: 0.76rem; margin-top: 2px; }
 /* A ticked trusted domain's domain controller (#121), under its row. */
 .td-dc { margin: 10px 0 2px 32px; max-width: 26rem; gap: 5px; }
 .td-dc[hidden] { display: none; }

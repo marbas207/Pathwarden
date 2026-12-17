@@ -833,13 +833,15 @@ struct CollectCommand {
     /// With --save: a new environment for this run, named NAME.
     #[arg(long, value_name = "NAME", requires = "save", conflicts_with = "env")]
     new_env: Option<String>,
-    /// With --save or --trusted: the app's workspace (default: the one
-    /// `pathwarden ui` uses).
+    /// With --save: the app's workspace (default: the one `pathwarden ui`
+    /// uses). With --trusted: a trust the domain's last run there didn't
+    /// have is marked as new.
     #[arg(long = "workspace", value_name = "DIR")]
     workspace: Option<PathBuf>,
-    /// Also collect the trusted domains the domain's last run in the app's
-    /// workspace says this account can read (the ones the app's Collect
-    /// page ticks), in the same run.
+    /// Also collect the domain's trusted domains that this account can
+    /// read (the ones the app's Trusted domains step ticks), in the same
+    /// run. Pathwarden reads the domain's trusts from its directory first
+    /// and lists them, with why any is left out.
     #[arg(long)]
     trusted: bool,
     /// Collect several domains without asking first.
@@ -2605,40 +2607,53 @@ fn source_words(inputs: &[PathBuf]) -> String {
     }
 }
 
-/// The trusted domains `collect --trusted` adds: the ones the
-/// newest run of `domain` in the workspace says this account can read.
-fn readable_trusted(workspace: Option<&std::path::Path>, domain: &str) -> Result<Vec<String>> {
-    let ws = save_cmd::workspace(workspace)?;
-    let Some(from) = pathwarden_ui::collect::trusted_for(&ws, &ws.all_runs(), domain) else {
+/// The trusted domains `collect --trusted` adds: the domain's trusts,
+/// read from its directory just now as the app's Trusted domains step
+/// reads them, and the ones this account can sign in to by default. The
+/// list is printed with what happens to each. The password asked for
+/// stays in `args` for the collection. With `workspace`, a trust its last
+/// run of the domain didn't have is marked as new, as the app marks it.
+/// `checks`: [`pathwarden_ui::collect::live_checks`], or a stand-in in
+/// tests.
+fn readable_trusted(
+    args: &mut pathwarden_collect::CollectArgs,
+    workspace: Option<&Path>,
+    checks: pathwarden_ui::collect::TrustChecks,
+) -> Result<Vec<String>> {
+    if !pathwarden_collect::builtin_available() {
         bail!(
-            "No run of {domain} in {} lists its trusted domains. Collect it once first, or name \
-             them with --domain.",
-            ws.root().display()
+            "This version of Pathwarden can't read the domain's trusts, because it doesn't \
+             include the built-in collector. Name the trusted domains with --domain."
         );
+    }
+    let mut req = args.first_request()?;
+    // The directory is read by the built-in collector, whatever collects.
+    req.method = pathwarden_collect::Method::Builtin;
+    req.scope = pathwarden_collect::Scope::DcOnly;
+    req.output_dir = PathBuf::from("connection-check");
+    let last = match workspace {
+        Some(_) => {
+            let ws = save_cmd::workspace(workspace)?;
+            pathwarden_ui::collect::last_run(&ws, &ws.all_runs(), &req.domain)
+        }
+        None => None,
     };
-    let readable = pathwarden_core::forest::readable(&from.domains);
-    // Offered but not ticked (lab item 53): selective authentication is
-    // on, or unknown because the trusting side wasn't collected.
-    for d in from
-        .domains
-        .iter()
-        .filter(|d| d.pick == pathwarden_core::forest::Pick::Maybe)
-    {
-        eprintln!(
-            "{} left out: {} Name it with --domain to try.",
-            ui::safe(&d.name),
-            d.why.as_deref().unwrap_or_default()
-        );
+    let answer = pathwarden_ui::collect::read_trusts(&req, checks, last.as_ref(), false, None)
+        .map_err(
+            |e| match e.downcast_ref::<pathwarden_collect::ConnectionError>() {
+                Some(ce) => anyhow::anyhow!(
+                    "Pathwarden couldn't read the trusts of {}. {}",
+                    req.domain,
+                    ce.message()
+                ),
+                None => e,
+            },
+        )?;
+    drop(req);
+    for line in pathwarden_ui::collect::trusts_cli_lines(&answer) {
+        eprintln!("{}", ui::safe(&line));
     }
-    if readable.is_empty() {
-        let warn = ui::severity(Severity::Medium);
-        anstream::eprintln!(
-            "{warn}Warning:{warn:#} The last run of {} lists no trusted domain this account can \
-             read.",
-            ui::safe(&from.domain)
-        );
-    }
-    Ok(readable)
+    Ok(answer.ticked())
 }
 
 /// Before collecting several domains: which, and the authorization
@@ -2674,7 +2689,11 @@ fn collect_cmd(mut c: CollectCommand) -> Result<ExitCode> {
     // Several domains: the trusted ones from the last run, then a
     // question unless --yes.
     let trusted = if c.trusted {
-        readable_trusted(c.workspace.as_deref(), c.args.first_domain())?
+        readable_trusted(
+            &mut c.args,
+            c.workspace.as_deref(),
+            pathwarden_ui::collect::live_checks,
+        )?
     } else {
         Vec::new()
     };
@@ -4797,6 +4816,102 @@ fn full_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(clap::Parser)]
+    struct CollectOnly {
+        #[command(flatten)]
+        args: pathwarden_collect::CollectArgs,
+    }
+
+    fn collect_args(domain: &str) -> pathwarden_collect::CollectArgs {
+        use clap::Parser;
+        CollectOnly::try_parse_from(["collect", "-d", domain, "-o", "out"])
+            .unwrap()
+            .args
+    }
+
+    type Checks = Vec<(String, anyhow::Result<pathwarden_collect::ConnectionCheck>)>;
+
+    /// No such domain: as the directory's DNS lookup fails.
+    fn no_such_domain(
+        req: &pathwarden_collect::CollectRequest,
+        _: bool,
+        _: &dyn Fn(&pathwarden_collect::ConnectionCheck) -> Vec<String>,
+    ) -> Checks {
+        vec![(
+            req.domain.clone(),
+            Err(pathwarden_collect::ConnectionError::new(
+                "no such host is known. (os error 11001)",
+            )
+            .into()),
+        )]
+    }
+
+    /// The child domain and one across a forest trust.
+    fn two_trusts(
+        req: &pathwarden_collect::CollectRequest,
+        _: bool,
+        _: &dyn Fn(&pathwarden_collect::ConnectionCheck) -> Vec<String>,
+    ) -> Checks {
+        let record =
+            |target: &str, sid: &str, kind: &str, attrs: u64| pathwarden_core::ingest::TrustInfo {
+                source: "CONTOSO.LOCAL".into(),
+                target: target.into(),
+                trust_type: kind.into(),
+                direction: "Bidirectional".into(),
+                transitive: true,
+                sid_filtering: false,
+                selective_auth: Some(false),
+                source_sid: "S-1-5-21-1-1-1".into(),
+                target_sid: sid.into(),
+                trust_attributes: Some(attrs),
+            };
+        let t = pathwarden_core::forest::DirectoryTrusts {
+            domain: "CONTOSO.LOCAL".into(),
+            sid: "S-1-5-21-1-1-1".into(),
+            forest: vec!["contoso.local".into(), "child.contoso.local".into()],
+            records: vec![
+                record("CHILD.CONTOSO.LOCAL", "S-1-5-21-2-2-2", "ParentChild", 0x20),
+                record("FABRIKAM.COM", "S-1-5-21-3-3-3", "Forest", 0x8),
+            ],
+        };
+        vec![(
+            req.domain.clone(),
+            Ok(pathwarden_collect::ConnectionCheck {
+                trusts: Some(Ok(t)),
+                ..Default::default()
+            }),
+        )]
+    }
+
+    /// `collect --trusted` with no earlier run: the trusts read just now,
+    /// the ones the app ticks taken; a domain that can't be found says so.
+    /// Without the built-in collector it stops and says why.
+    #[test]
+    fn trusted_reads_the_trusts_with_no_earlier_run() {
+        let mut args = collect_args("contoso.local");
+        if !pathwarden_collect::builtin_available() {
+            let e = readable_trusted(&mut args, None, two_trusts).unwrap_err();
+            assert!(
+                e.to_string()
+                    .contains("doesn't include the built-in collector"),
+                "{e}"
+            );
+            return;
+        }
+        assert_eq!(
+            readable_trusted(&mut args, None, two_trusts).unwrap(),
+            ["child.contoso.local"]
+        );
+        let mut args = collect_args("nosuch.invalid");
+        let e = readable_trusted(&mut args, None, no_such_domain).unwrap_err();
+        let shown = e.to_string();
+        assert!(
+            shown.starts_with("Pathwarden couldn't read the trusts of nosuch.invalid. "),
+            "{shown}"
+        );
+        assert!(shown.contains("can't find that domain"), "{shown}");
+    }
 
     /// `pathwarden retest targeted` and the run page's Retest now are one
     /// piece of code: the same finding, re-read through the same fake

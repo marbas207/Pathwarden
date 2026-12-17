@@ -109,9 +109,33 @@ depend on it are **Can't tell**. For ESC9 and ESC10, see
 
 ## Trusted domains
 
-For paths that cross trusts, collect the trusted domains in the same run:
-tick them under **Trusted domains** on **Where**, or give `--domain` again.
-A domain that fails is skipped.
+For paths that cross trusts, collect the trusted domains in the same run.
+A domain that fails is skipped; the others are still analyzed.
+
+In the app, **Next** on **Who** signs in to the domain and reads its trusts
+from the domain controller: its trust objects under `CN=System` and its
+forest's domains. No earlier run is needed. The **Trusted domains** step
+then lists them:
+
+- A domain that trusts yours is ticked once Pathwarden has signed in to it.
+  The line under it names the domain controller it signed in through, or
+  says why the sign-in failed. Pathwarden signs in to a few domains at a
+  time and stops waiting after a minute.
+- A domain whose side of the trust Pathwarden can't read may still refuse
+  your account (selective authentication). It is offered unticked. Tick it
+  and Pathwarden tries to sign in there and then.
+- A domain your account can't sign in to is greyed out, with the reason.
+
+After an earlier run of the domain on this computer, the domains you chose
+then are ticked again, and a trust the run didn't have says **New since
+your last run**. When the trusts can't be read, the run collects the domain
+alone. A domain with no trusts skips the step.
+
+On the command line, give `--domain` again for each trusted domain, or pass
+`--trusted`. With `--trusted`, Pathwarden reads the trusts the same way,
+lists them with what happens to each, and collects the ones the app would
+tick. With `--workspace`, it also marks a trust that the domain's last run
+there didn't have. One run collects at most 50 trusted domains.
 
 ## Run it on a schedule
 

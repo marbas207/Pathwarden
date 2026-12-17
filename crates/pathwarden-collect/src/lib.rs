@@ -45,14 +45,15 @@ pub mod signature;
 mod builtin;
 
 pub use check::{
-    test_connection, test_connection_with, ConnectionCheck, ConnectionError, Count, Problem,
+    test_connection, test_connection_reading_trusts, test_connection_with, ConnectionCheck,
+    ConnectionError, Count, Problem,
 };
 pub use cli::{
     named_servers, parse_servers, server_host, CollectArgs, DomainServers, ServerError, Verbosity,
 };
 pub use domains::{
     collect_domains, domain_folder, merged, names_account_domain, short_reason, test_domains,
-    unused_servers, DomainEvent, DomainResult, DomainState,
+    test_domains_then, unused_servers, DomainEvent, DomainResult, DomainState, NOT_IN_TIME,
 };
 pub use output::{discover_outputs, summarize_outputs, Snapshot};
 pub use progress::{Status, Step, Tracker};

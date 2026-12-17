@@ -44,17 +44,20 @@ job runs at a time; Home links back to it.
 
 ### The Collect wizard
 
-1. **Where**: the domain and its domain controller. **Trusted domains**
-   adds other domains to the run.
+1. **Where**: the domain and its domain controller.
 2. **Who**: **Use my Windows account** or **Enter a user and password**
    (needs **Encrypt with LDAPS (port 636)**, unless **Advanced** ›
    **Allow plain LDAP** is ticked:
    [plain LDAP when LDAPS fails](collect.md#plain-ldap-when-ldaps-fails)).
-   Leave **Kerberos only** and **Require SMB signing** on.
-3. **How deep**: **Quick** reads the directory only. **Full** adds sessions
+   Leave **Kerberos only** and **Require SMB signing** on. **Next** signs
+   in and reads the domain's trusts.
+3. **Trusted domains**: the domains to collect in the same run
+   ([trusted domains](collect.md#trusted-domains)). A domain with no trusts
+   skips this step.
+4. **How deep**: **Quick** reads the directory only. **Full** adds sessions
    and local groups from every computer.
-4. **Check**: a connection check. A failure says which screen to fix.
-5. **Collect**: **Start collecting**. **Keep the raw collection** keeps the
+5. **Check**: a connection check. A failure says which screen to fix.
+6. **Collect**: **Start collecting**. **Keep the raw collection** keeps the
    files; **Analyze other data with it** adds AzureHound or OpenGraph files.
 
 What each choice reads: [collect.md](collect.md#what-each-method-collects).

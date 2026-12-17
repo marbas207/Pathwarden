@@ -26,7 +26,15 @@ const SPRITE: &str = r##"<svg class="sprite" width="0" height="0" aria-hidden="t
 const DOCS_COLLECT: &str = "https://pathwarden.org/docs/collect.html#what-each-method-collects";
 const SHARPHOUND_RELEASES: &str = "https://github.com/SpecterOps/SharpHound/releases";
 
-const STEPS: [&str; 6] = ["Where", "Who", "How deep", "Check", "Collect", "Results"];
+const STEPS: [&str; 7] = [
+    "Where",
+    "Who",
+    "Trusted domains",
+    "How deep",
+    "Check",
+    "Collect",
+    "Results",
+];
 
 /// The head every Collect page adds to the shell's body.
 fn head() -> String {
@@ -220,12 +228,6 @@ pub fn wizard(
       {server_err}
     </div>
   </fieldset>
-  <fieldset class="field" id="trusted" hidden>
-    <div class="td-head"><legend>Trusted domains {tip_td}</legend><span class="td-count"><span id="td-count"></span><button type="button" class="td-all" id="td-all">Untick all</button></span></div>
-    <p class="hint" id="td-hint"></p>
-    <ul class="td-list" id="td-list"></ul>
-    {trusted_err}
-  </fieldset>
 </section>
 "##,
         i_globe = icon("i-globe"),
@@ -233,12 +235,6 @@ pub fn wizard(
         dc = esc(dc_detected.map(String::as_str).unwrap_or_default()),
         domain_err = field_error("domain"),
         server_err = field_error("server"),
-        trusted_err = field_error("trusted"),
-        tip_td = crate::pages::tip(
-            "tip-td",
-            "Trusted domains",
-            "Readable when it trusts your domain. The Check step signs in to each ticked one first."
-        ),
     );
 
     // ---- 2. Who
@@ -321,7 +317,33 @@ pub fn wizard(
         ldaps_err = field_error("ldaps"),
     );
 
-    // ---- 3. How deep
+    // ---- 3. Trusted domains: filled in by collect.js from the domain's
+    // trusts, read when Next is chosen on Who.
+    let _ = write!(
+        b,
+        r##"<section class="wiz-step card" data-step="3" aria-labelledby="s3-title" hidden>
+  <header class="ws-head"><span class="ws-ic">{i_domain}</span><div><h2 class="sub" id="s3-title" tabindex="-1">Which trusted domains should it collect too?</h2><p class="muted" id="td-sub"></p></div></header>
+  <fieldset class="field" id="trusted">
+    <div class="td-head" id="td-head"><legend>Trusted domains {tip_td}</legend><span class="td-count"><span id="td-count"></span><button type="button" class="td-all" id="td-all">Untick all</button></span></div>
+    <ul class="td-list" id="td-list"></ul>
+    <p class="hint" id="td-note" hidden></p>
+    <p class="td-unread" id="td-unread" hidden>{i_alert}<span id="td-unread-text"></span></p>
+    {trusted_err}
+  </fieldset>
+</section>
+"##,
+        i_domain = icon("i-domain"),
+        i_alert = icon("i-alert"),
+        trusted_err = field_error("trusted"),
+        tip_td = crate::pages::tip(
+            "tip-td",
+            "Trusted domains",
+            "Pathwarden reads them from the domain controller each time. It can collect a domain \
+             that trusts yours."
+        ),
+    );
+
+    // ---- 4. How deep
     let builtin_why = (!BUILTIN).then_some(
         "Not included in this version of Pathwarden. Use SharpHound, or collect elsewhere and upload the file.",
     );
@@ -329,8 +351,8 @@ pub fn wizard(
     let none_available = !BUILTIN && !windows;
     let _ = write!(
         b,
-        r##"<section class="wiz-step card" data-step="3" aria-labelledby="s3-title" hidden>
-  <header class="ws-head"><span class="ws-ic">{i_layers}</span><div><h2 class="sub" id="s3-title" tabindex="-1">How much should Pathwarden collect?</h2><p class="muted">You can start quick and run a full collection later.</p></div></header>
+        r##"<section class="wiz-step card" data-step="4" aria-labelledby="s4-title" hidden>
+  <header class="ws-head"><span class="ws-ic">{i_layers}</span><div><h2 class="sub" id="s4-title" tabindex="-1">How much should Pathwarden collect?</h2><p class="muted">You can start quick and run a full collection later.</p></div></header>
   <fieldset class="field">
     <legend class="sr-only">Depth</legend>
     <div class="choices two">{quick}{full}</div>
@@ -429,11 +451,11 @@ pub fn wizard(
         sharphound_err = field_error("sharphound"),
     );
 
-    // ---- 4. Check
+    // ---- 5. Check
     let _ = write!(
         b,
-        r##"<section class="wiz-step card" data-step="4" aria-labelledby="s4-title" hidden>
-  <header class="ws-head"><span class="ws-ic">{i_plug}</span><div><h2 class="sub" id="s4-title" tabindex="-1">Check the connection</h2><p class="muted" id="check-intro">Pathwarden signs in and reads a little, without collecting anything yet.</p></div></header>
+        r##"<section class="wiz-step card" data-step="5" aria-labelledby="s5-title" hidden>
+  <header class="ws-head"><span class="ws-ic">{i_plug}</span><div><h2 class="sub" id="s5-title" tabindex="-1">Check the connection</h2><p class="muted" id="check-intro">Pathwarden signs in and reads a little, without collecting anything yet.</p></div></header>
   <dl class="recap" id="recap"></dl>
   <div class="check card" id="check" aria-live="polite">
     <div class="check-state" id="check-idle"><button type="button" class="btn" id="check-run">{i_plug} <span id="check-label">Check the connection</span></button></div>
@@ -449,12 +471,12 @@ pub fn wizard(
         i_back = icon("i-back"),
     );
 
-    // ---- 5. Collect
+    // ---- 6. Collect
     let _ = write!(
         b,
-        r##"<section class="wiz-step card" data-step="5" aria-labelledby="s5-title" hidden>
+        r##"<section class="wiz-step card" data-step="6" aria-labelledby="s6-title" hidden>
   <div id="collect-ready">
-    <header class="ws-head"><span class="ws-ic">{i_radar}</span><div><h2 class="sub" id="s5-title" tabindex="-1">Ready to collect</h2><p class="muted" id="ready-summary"></p></div></header>
+    <header class="ws-head"><span class="ws-ic">{i_radar}</span><div><h2 class="sub" id="s6-title" tabindex="-1">Ready to collect</h2><p class="muted" id="ready-summary"></p></div></header>
     <label class="toggle"><input type="checkbox" id="keep"{keep}><span class="t-body"><strong>Keep the raw collection</strong><span>Kept on this computer, with this environment's runs. Otherwise it's deleted after the analysis, because it maps your whole domain.</span></span></label>
     <div class="also" id="also">
       <h3>Add other data <span class="muted small">(optional)</span></h3>

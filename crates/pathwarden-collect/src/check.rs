@@ -32,6 +32,10 @@ pub struct ConnectionCheck {
     /// reading computers, in a sentence ("Got a Kerberos ticket for
     /// CONTOSO\svc from dc01.contoso.local.").
     pub kerberos: Option<String>,
+    /// The built-in collector: the domain's own trusts as its directory
+    /// lists them, or why they couldn't be read, in a sentence. `None`
+    /// for an external collector, which reads nothing here.
+    pub trusts: Option<Result<pathwarden_core::forest::DirectoryTrusts, String>>,
 }
 
 /// An object count that may have been cut short.
@@ -344,6 +348,23 @@ pub fn test_connection_with(
     req: &CollectRequest,
     sign_in: &crate::RunSignIn,
 ) -> anyhow::Result<ConnectionCheck> {
+    check_with(req, sign_in, false)
+}
+
+/// [`test_connection_with`], also reading the domain's own trusts
+/// ([`ConnectionCheck::trusts`]) with the built-in collector.
+pub fn test_connection_reading_trusts(
+    req: &CollectRequest,
+    sign_in: &crate::RunSignIn,
+) -> anyhow::Result<ConnectionCheck> {
+    check_with(req, sign_in, true)
+}
+
+fn check_with(
+    req: &CollectRequest,
+    sign_in: &crate::RunSignIn,
+    read_trusts: bool,
+) -> anyhow::Result<ConnectionCheck> {
     crate::validate_target(req).map_err(|e| ConnectionError::settings(e.to_string()))?;
     match &req.method {
         Method::External { program, kind } => {
@@ -361,7 +382,7 @@ pub fn test_connection_with(
                 ..ConnectionCheck::default()
             })
         }
-        Method::Builtin => builtin_check(req, sign_in),
+        Method::Builtin => builtin_check(req, sign_in, read_trusts),
     }
 }
 
@@ -369,14 +390,16 @@ pub fn test_connection_with(
 fn builtin_check(
     req: &CollectRequest,
     sign_in: &crate::RunSignIn,
+    read_trusts: bool,
 ) -> anyhow::Result<ConnectionCheck> {
-    Ok(crate::builtin::check(req, sign_in)?)
+    Ok(crate::builtin::check(req, sign_in, read_trusts)?)
 }
 
 #[cfg(not(feature = "builtin"))]
 fn builtin_check(
     _req: &CollectRequest,
     _sign_in: &crate::RunSignIn,
+    _read_trusts: bool,
 ) -> anyhow::Result<ConnectionCheck> {
     Err(ConnectionError {
         problem: Problem::NoBuiltin,

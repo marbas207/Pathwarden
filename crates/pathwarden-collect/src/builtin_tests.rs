@@ -368,7 +368,7 @@ fn malformed_bind_names_are_refused_in_plain_words() {
         password: Secret::new("x"),
     };
     req.ldaps = true;
-    let e = check(&req, &crate::RunSignIn::default()).unwrap_err();
+    let e = check(&req, &crate::RunSignIn::default(), false).unwrap_err();
     assert_eq!(e.problem, crate::Problem::Settings);
     assert!(e.detail.contains("mixes"), "{}", e.detail);
 }

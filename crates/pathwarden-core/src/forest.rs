@@ -998,8 +998,9 @@ pub use words::*;
 
 mod trusted;
 pub use trusted::{
-    off_other_domain, readable, trusted_domains, Pick, TrustedDomain, MAYBE_SELECTIVE,
-    OFF_BEYOND_FOREST, OFF_DISABLED, OFF_ONE_WAY, OFF_SID_ONLY,
+    directory_map, off_other_domain, readable, trusted_domains, trusted_in_directory,
+    DirectoryTrusts, Pick, TrustedDomain, MAYBE_SELECTIVE, OFF_BEYOND_FOREST, OFF_DISABLED,
+    OFF_ONE_WAY, OFF_SID_ONLY,
 };
 
 #[cfg(test)]

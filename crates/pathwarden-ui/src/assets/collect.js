@@ -67,7 +67,7 @@
 
   var BUILTIN = wiz.getAttribute("data-builtin") === "1";
   var WINDOWS = wiz.getAttribute("data-windows") === "1";
-  var LABELS = ["Where", "Who", "How deep", "Check", "Collect", "Results"];
+  var LABELS = ["Where", "Who", "Trusted domains", "How deep", "Check", "Collect", "Results"];
   var step = 1;
   var checked = false; // the connection check passed for the current answers
   var checking = false;
@@ -113,9 +113,18 @@
   // The answers and the step, kept for this tab (sessionStorage) so a
   // reload, or Back to the page, doesn't start over. Never the password.
   var SAVED = "pathwarden-collect";
+  // Version 2: the Trusted domains step is step 3. An entry of another
+  // version is dropped.
+  var SAVED_VERSION = 2;
+  // The answers kept after a collection starts, for its page opened again
+  // (Try again, Back): the job's, with the trusts as read.
+  var SAVED_JOB = "pathwarden-collect-job";
   function save() {
-    try {
-      sessionStorage.setItem(SAVED, JSON.stringify({
+    try { sessionStorage.setItem(SAVED, JSON.stringify(kept())); } catch (e) {}
+  }
+  function kept() {
+    return {
+        v: SAVED_VERSION,
         step: step,
         dcmode: radio("dcmode"),
         domain: $("domain").value,
@@ -134,11 +143,13 @@
         collector: radio("collector"),
         sharphound: $("sharphound").value,
         keep: $("keep").checked,
-        // Before the list is in, the ticks kept so far.
-        trusted: tdLoaded ? ticked() : tdKept,
-        trusted_servers: tdDcKept()
-      }));
-    } catch (e) {}
+        trusted: ticked(),
+        trusted_servers: tdDcKept(),
+        // What the domain's trusts were when read, with how each sign-in
+        // went (no password in it).
+        trusts: td,
+        trusts_skipped: tdSkip
+      };
   }
   function forget() {
     try { sessionStorage.removeItem(SAVED); } catch (e) {}
@@ -148,6 +159,7 @@
     var s = null;
     try { s = JSON.parse(sessionStorage.getItem(SAVED) || "null"); } catch (e) {}
     if (!s || typeof s !== "object") return 0;
+    if (s.v !== SAVED_VERSION) { forget(); return 0; }
     // An entry this page can't use (another version's, say) is dropped
     // rather than leave the wizard stuck.
     try { return apply(s); } catch (e) { forget(); return 0; }
@@ -173,17 +185,27 @@
     box("service-reads", s.service_reads);
     box("task-reads", s.task_reads);
     box("keep", s.keep);
-    if (Array.isArray(s.trusted)) tdKept = s.trusted.filter(function (t) { return typeof t === "string"; }).slice(0, 50);
+    var ticks = Array.isArray(s.trusted) ? s.trusted.filter(function (t) { return typeof t === "string"; }).slice(0, 50) : [];
     if (s.trusted_servers && typeof s.trusted_servers === "object") {
       Object.keys(s.trusted_servers).slice(0, 50).forEach(function (k) {
         var v = s.trusted_servers[k];
         if (typeof v === "string") tdDc[k.toLowerCase()] = v.slice(0, 255);
       });
     }
+    // The trusts as read for this domain, with the ticks as they were.
+    var t = s.trusts;
+    if (t && typeof t === "object" && Array.isArray(t.domains) &&
+        String(t.domain || "").toLowerCase() === $("domain").value.trim().toLowerCase()) {
+      tdShow(t, ticks);
+      tdSkip = s.trusts_skipped === true;
+    }
     var n = Math.floor(Number(s.step)) || 1;
-    // The check (step 4) runs again; a password has to be typed again.
-    n = Math.max(1, Math.min(n, 3));
+    // The check (step 5) runs again; a password has to be typed again.
+    n = Math.max(1, Math.min(n, 4));
     if (radio("auth") === "password" && n > 2) n = 2;
+    // The trusts are read again when they weren't kept.
+    if (n > 2 && !td) n = 2;
+    if (n === 3 && tdSkip) n = 4;
     return n;
   }
 
@@ -218,39 +240,42 @@
   }
 
   // ------------------------------------------------- Trusted domains
-  // Step 1 lists the domain's trusted domains, from its last run: ticked
-  // when the domain can probably be read with this sign-in, greyed with
-  // the reason when it can't.
+  // Step 3 lists the domain's trusts, read from its directory when Next is
+  // chosen on Who, with how signing in to each went. A ticked domain is
+  // collected in the same run; ticking one Pathwarden hasn't signed in to
+  // signs in to it there and then.
   var PICK = parse(wiz.getAttribute("data-pick") || "[]");
   if (!Array.isArray(PICK)) PICK = [];
-  var tdKept = null; // ticked in the answers kept for this tab
-  var tdLoaded = false; // the list shows the domain's trusted domains
-  var tdFor = null, tdTimer = null, tdSeq = 0;
+  var td = null; // the answer for the domain, its rows updated by sign-ins
+  var tdSkip = false; // the domain has no trusts: step 3 is passed over
+  var reading = false;
   // A trusted domain's domain controller as typed, by its lower-case name;
-  // blank: found through DNS. Kept when the box is unticked and ticked
-  // again; another first domain starts with none.
+  // blank: found through DNS. Asked for under a domain Pathwarden couldn't
+  // sign in to; another first domain starts with none.
   var tdDc = {};
   function ticked() {
     return Array.prototype.map.call(document.querySelectorAll("#td-list input[type=checkbox]:checked:not(:disabled)"), function (i) { return i.value; });
   }
-  // Each ticked domain shows its domain controller field; what is typed
-  // is kept.
+  function tdRow(name) {
+    if (!td) return null;
+    for (var i = 0; i < td.domains.length; i++) {
+      if (String(td.domains[i].name).toLowerCase() === String(name).toLowerCase()) return td.domains[i];
+    }
+    return null;
+  }
+  // What is typed in the domain controller fields is kept.
   function tdFields() {
-    document.querySelectorAll("#td-list li").forEach(function (li) {
-      var box = li.querySelector("input[type=checkbox]"), sub = li.querySelector(".td-dc");
-      if (!box || !sub) return;
-      sub.hidden = !box.checked || box.disabled;
-      var dc = sub.querySelector("input");
-      tdDc[box.value.toLowerCase()] = dc.value;
+    document.querySelectorAll("#td-list .td-dc input").forEach(function (dc) {
+      tdDc[dc.getAttribute("data-domain").toLowerCase()] = dc.value;
     });
   }
   // The typed domain controllers of the ticked domains, as
   // `--server DOMAIN=HOST` names them.
   function tdServers() {
     var out = {};
-    document.querySelectorAll("#td-list li").forEach(function (li) {
-      var box = li.querySelector("input[type=checkbox]"), dc = li.querySelector(".td-dc input");
-      if (box && dc && box.checked && !box.disabled && dc.value.trim()) out[box.value] = dc.value.trim();
+    ticked().forEach(function (n) {
+      var dc = (tdDc[n.toLowerCase()] || "").trim();
+      if (dc) out[n] = dc;
     });
     return out;
   }
@@ -268,7 +293,6 @@
     var n = ticked().length;
     $("td-count").textContent = n + " of " + all + " ticked";
     $("td-all").hidden = n === 0;
-    // Said before the Check step signs in to them.
   }
   function alertIcon() {
     var svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -279,16 +303,23 @@
     svg.appendChild(use);
     return svg;
   }
-  function renderTrusted(data, domain) {
-    var box = $("trusted"), ul = $("td-list");
+  // The sentence under a row: how signing in went, that the account may
+  // not be allowed in, or why it can't be collected.
+  function tdWhy(why, d) {
+    why.innerHTML = "";
+    why.className = "td-why";
+    why.title = d.detail ? "Details: " + d.detail : "";
+    var warn = d.signed_in === false || (d.pick === "maybe" && d.signed_in !== true);
+    if (warn && d.pick !== "off") { why.className += " maybe"; why.appendChild(alertIcon()); }
+    why.appendChild(document.createTextNode(d.line || ""));
+    why.hidden = !d.line;
+  }
+  // `want`: the names to tick, else the answer's own ticks.
+  function tdShow(data, want) {
+    td = data;
+    var ul = $("td-list");
     ul.innerHTML = "";
-    var doms = (data && Array.isArray(data.domains)) ? data.domains : [];
-    // A link's picks tick only what the page would tick (the same rule as
-    // --trusted): selective authentication stays the user's own tick. The
-    // answers kept for this tab are the user's ticks, kept as they were.
-    var fromLink = PICK.length > 0;
-    var want = fromLink ? PICK : tdKept;
-    PICK = []; tdKept = null; tdLoaded = true;
+    var doms = Array.isArray(data.domains) ? data.domains : [];
     doms.forEach(function (d) {
       if (!d || typeof d.name !== "string") return;
       var off = d.pick === "off";
@@ -298,62 +329,152 @@
       var input = document.createElement("input"); input.type = "checkbox"; input.value = d.name;
       input.disabled = off;
       input.checked = !off && (want
-        ? want.some(function (w) { return String(w).toLowerCase() === d.name.toLowerCase(); }) &&
-          (!fromLink || d.pick === "on")
-        : d.pick === "on");
+        ? want.some(function (w) { return String(w).toLowerCase() === d.name.toLowerCase(); }) && d.signed_in === true
+        : d.ticked === true);
       var body = document.createElement("span"); body.className = "t-body";
       var name = document.createElement("span"); name.className = "td-name";
-      var strong = document.createElement("strong"); strong.textContent = d.name;
+      // DNS names read in lower case, as the domain is typed.
+      var strong = document.createElement("strong"); strong.textContent = d.name.toLowerCase();
       var chip = document.createElement("span"); chip.className = "td-chip"; chip.textContent = d.chip || "";
+      if (d.new) {
+        chip.appendChild(document.createTextNode(d.chip ? " · " : ""));
+        var fresh = document.createElement("span"); fresh.className = "td-new"; fresh.textContent = "New since your last run";
+        chip.appendChild(fresh);
+      }
       name.appendChild(strong); name.appendChild(chip);
       body.appendChild(name);
-      if (d.why) {
-        var why = document.createElement("span");
-        why.className = "td-why" + (d.pick === "maybe" ? " maybe" : "");
-        if (d.pick === "maybe") why.appendChild(alertIcon());
-        why.appendChild(document.createTextNode(d.why));
-        body.appendChild(why);
-      }
+      var why = document.createElement("span");
+      tdWhy(why, d);
+      body.appendChild(why);
       label.appendChild(input); label.appendChild(body);
       li.appendChild(label);
       if (!off) {
-        // Optional: its domain controller, else one found through DNS.
+        // After a sign-in that didn't work: its domain controller, else
+        // one found through DNS.
         var id = "td-dc-" + ul.children.length;
         var sub = document.createElement("div"); sub.className = "sub-field td-dc";
         var lab = document.createElement("label"); lab.htmlFor = id; lab.textContent = "Domain controller ";
         var opt = document.createElement("span"); opt.className = "opt"; opt.textContent = "optional";
         lab.appendChild(opt);
         var dc = document.createElement("input"); dc.type = "text"; dc.id = id;
+        dc.setAttribute("data-domain", d.name);
         dc.placeholder = "Find through DNS"; dc.spellcheck = false;
         dc.setAttribute("autocapitalize", "off"); dc.setAttribute("autocomplete", "off");
         dc.value = tdDc[d.name.toLowerCase()] || "";
         sub.appendChild(lab); sub.appendChild(dc);
+        sub.hidden = d.signed_in !== false;
         li.appendChild(sub);
       }
       ul.appendChild(li);
     });
-    box.hidden = !ul.children.length;
-    $("td-hint").textContent = data && data.from
-      ? "From " + data.from + "'s last run. Ticked domains are collected in this run, one after another."
-      : "";
+    var any = ul.children.length > 0;
+    $("td-head").hidden = !any;
+    ul.hidden = !any;
+    $("td-note").hidden = !data.note;
+    $("td-note").textContent = data.note || "";
+    $("td-unread").hidden = !data.unread;
+    $("td-unread-text").textContent = data.unread || "";
+    // Without a domain controller that answered (a build that can't read
+    // trusts), nothing is said about signing in.
+    $("td-sub").textContent = data.unread
+      ? (data.server ? "Pathwarden signed in to " + data.domain + "." : "")
+      : "Pathwarden found these trusts on " + data.domain + " just now. " + (data.again
+        ? "The domains you chose last time are ticked again."
+        : "The domains you tick are collected in this run, one after another.");
     tdCount();
   }
-  function loadTrusted(now) {
-    var domain = $("domain").value.trim();
-    if (domain === tdFor) return;
-    clearTimeout(tdTimer);
-    // Another domain: the ticks kept were for the one before.
-    if (tdFor !== null) { tdKept = null; PICK = []; tdDc = {}; }
-    tdLoaded = false;
-    tdTimer = setTimeout(function () {
-      tdFor = domain;
-      var seq = ++tdSeq;
-      if (!HOST.test(domain) || domain.indexOf(".") < 0) { renderTrusted(null, domain); return; }
-      fetch("/api/collect/trusted?domain=" + encodeURIComponent(domain), { credentials: "same-origin" })
-        .then(function (r) { return r.text(); })
-        .then(function (t) { if (seq === tdSeq) renderTrusted(parse(t), domain); })
-        .catch(function () { if (seq === tdSeq) renderTrusted(null, domain); });
-    }, now ? 0 : 400);
+  function tdClear() {
+    // A link's picks were for its own domain.
+    td = null; tdSkip = false; tdDc = {}; PICK = [];
+    $("td-list").innerHTML = "";
+  }
+  // Ticking a domain Pathwarden hasn't signed in to signs in to it.
+  function tdSignIn(input) {
+    var d = tdRow(input.value);
+    if (!d || d.signed_in === true || !input.checked) return;
+    var li = input.closest("li"), why = li.querySelector(".td-why");
+    input.disabled = true;
+    why.innerHTML = ""; why.className = "td-why wait"; why.hidden = false; why.title = "";
+    why.textContent = "Pathwarden is signing in to this domain.";
+    var a = payload();
+    a.trusted = [d.name];
+    var dc = (tdDc[d.name.toLowerCase()] || "").trim();
+    a.trusted_servers = {};
+    if (dc) a.trusted_servers[d.name] = dc;
+    post("/api/collect/trusts/sign-in", a).then(function (r) {
+      input.disabled = false;
+      if (r.ok) {
+        d.signed_in = r.data.signed_in === true;
+        d.line = r.data.line || "";
+        d.detail = r.data.detail || "";
+      } else {
+        d.signed_in = false;
+        d.line = r.data.error || "Pathwarden couldn't sign in here.";
+        d.detail = "";
+      }
+      input.checked = d.signed_in;
+      tdWhy(why, d);
+      li.querySelector(".td-dc").hidden = d.signed_in !== false;
+      tdCount();
+      save();
+    }, function () {
+      input.disabled = false;
+      input.checked = false;
+      d.signed_in = false;
+      d.line = "Pathwarden isn't answering. Is it still running?";
+      tdWhy(why, d);
+      tdCount();
+    });
+  }
+  // Next on Who: reads the domain's trusts, then shows them, or passes
+  // over step 3 when there are none.
+  function readTrusts() {
+    if (reading) return;
+    reading = true;
+    var label = next.innerHTML;
+    next.disabled = true;
+    next.textContent = "Reading trusted domains…";
+    var a = payload();
+    // The ticks so far (or a link's), kept where they still can be.
+    // A link's picks are signed in to like the user's own ticks, and the
+    // server ticks only the ones it signed in to.
+    var keep = PICK.length ? PICK.slice() : (td ? ticked() : null);
+    if (keep) a.ticked = keep;
+    post("/api/collect/trusts", a).then(function (r) {
+      reading = false;
+      next.innerHTML = label;
+      next.disabled = false;
+      if (!r.ok) {
+        // A trusted domain's domain controller (step 3) is shown at its
+        // list when there is one; the rest at Where or Who.
+        var stepTo = r.data.step === 1 ? 1 : r.data.step === 3 && td ? 3 : 2;
+        if (stepTo !== step) go(stepTo);
+        fieldError(r.data.field || "auth", r.data.error || "Pathwarden couldn't read the trusts. Try again.");
+        return;
+      }
+      PICK = [];
+      tdShow(r.data, null);
+      tdSkip = !r.data.unread && !(r.data.domains || []).length;
+      if (checked) resetCheck();
+      go(tdSkip ? 4 : 3);
+    }, function () {
+      reading = false;
+      next.innerHTML = label;
+      next.disabled = false;
+      fieldError("auth", "Pathwarden isn't answering. Is it still running?");
+    });
+  }
+  // Step 3's place in the steps: passed over, with "None" under it.
+  function tdNote() {
+    var li = document.querySelector('#wiz-progress li[data-step="3"] .sp-l');
+    if (!li) return;
+    var note = li.querySelector(".sp-note");
+    if (tdSkip && step > 3) {
+      if (!note) { note = document.createElement("span"); note.className = "sp-note"; li.appendChild(note); }
+      note.textContent = "None";
+    } else if (note) {
+      li.removeChild(note);
+    }
   }
   $("td-all").addEventListener("click", function () {
     document.querySelectorAll("#td-list input[type=checkbox]:checked").forEach(function (i) { i.checked = false; });
@@ -363,7 +484,7 @@
   });
 
   // The answers plus the password, for the two requests that need it; and
-  // where the run goes (step 5) with its label.
+  // where the run goes (step 6) with its label.
   function payload() {
     var a = answers();
     if (a.auth === "password") a.password = $("password").value;
@@ -378,7 +499,7 @@
     return a;
   }
 
-  // Step 5: other collectors' files to analyze with the collection,
+  // Step 6: other collectors' files to analyze with the collection,
   // chosen and listed as on Analyze (app.js's PathwardenFiles), each with
   // what it is. Uploaded when Start collecting is pressed, just before
   // the collection starts.
@@ -439,7 +560,7 @@
       });
   }
 
-  // Step 5: where the run goes, from the domain it collects
+  // Step 6: where the run goes, from the domain it collects
   // (env_where.rs); Start waits while something's off and nothing is
   // chosen.
   var where = $("ew") && window.PathwardenWhere
@@ -454,7 +575,7 @@
     checkStopped();
   }
 
-  // Step 5: a read of the domain that stopped and can be resumed,
+  // Step 6: a read of the domain that stopped and can be resumed,
   // in the environment chosen: offered with Resume (the main button) and
   // Start over instead of Start collecting.
   var stoppedFor = null, stoppedSeq = 0;
@@ -466,7 +587,7 @@
     $("collect-start").hidden = !!text;
   }
   function checkStopped() {
-    if (step !== 5 || job) return;
+    if (step !== 6 || job) return;
     var a = payload();
     delete a.password;
     delete a.label;
@@ -585,19 +706,19 @@
       if (!a.user) return fieldError("user", "Enter the user name."), false;
       if (!$("password").value) return fieldError("password", "Enter the password."), false;
     }
-    if (n === 3) {
+    if (n === 4) {
       var r = document.querySelector('input[name="collector"]:checked');
       if (!r || r.disabled) return fieldError("collector", "Choose a collector. If none is available here, analyze a file collected elsewhere on the Analyze page."), false;
       if (a.collector === "sharphound" && !a.sharphound)
         return fieldError("sharphound", "Enter where SharpHound.exe is, like C:\\Tools\\SharpHound.exe."), false;
     }
-    if (n === 4 && !checked) {
+    if (n === 5 && !checked) {
       return false;
     }
     return true;
   }
 
-  // Step 4's summary of the answers.
+  // Step 5's summary of the answers.
   function recap() {
     var a = answers();
     var dl = $("recap");
@@ -618,7 +739,7 @@
     else if (!a.server) dc = "Find through DNS (not looked up yet)";
     row("Domain", a.domain);
     row("Domain controller", dc);
-    if (a.trusted.length) row("Trusted domains", a.trusted.join(", "));
+    row("Trusted domains", a.trusted.length ? a.trusted.join(", ") : "None");
     var me = document.querySelector("[data-account]").getAttribute("data-account");
     row("Sign in as", a.auth === "password" ? a.user : "Your Windows account" + (me ? " (" + me + ")" : ""));
     row("Connection", a.ldaps
@@ -692,7 +813,7 @@
         $("check-fix").setAttribute("data-field", r.data.field || "");
         showCheck("bad");
       }
-      if (step === 4) recap();
+      if (step === 5) recap();
       refreshNav();
     }, function () {
       checking = false;
@@ -712,11 +833,11 @@
   });
 
   function refreshNav() {
-    back.hidden = step === 1 || step >= 5;
-    next.hidden = step >= 5;
-    next.disabled = step === 4 && (!checked || checking);
-    nav.hidden = step >= 5 && job !== null;
-    if (step === 5 && job === null) back.hidden = false;
+    back.hidden = step === 1 || step >= 6;
+    next.hidden = step >= 6;
+    next.disabled = (step === 5 && (!checked || checking)) || reading;
+    nav.hidden = step >= 6 && job !== null;
+    if (step === 6 && job === null) back.hidden = false;
   }
 
   function progressTo(n, done) {
@@ -724,23 +845,30 @@
   }
 
   function go(n, quiet) {
+    // Passed over: no trusts to choose from.
+    if (n === 3 && tdSkip) n = step > 3 ? 2 : 4;
+    // Not read (a page reopened on a collection): read from Who again.
+    if (n === 3 && !td) n = 2;
     step = n;
     if (job === null) save();
     Object.keys(sections).forEach(function (k) { sections[k].hidden = Number(k) !== n; });
     progressTo(n, false);
-    if (n === 4) recap();
-    if (n === 5) { recap(); loadWhere(); checkStopped(); }
+    tdNote();
+    if (n === 5) recap();
+    if (n === 6) { recap(); loadWhere(); checkStopped(); }
     refreshNav();
     if (!quiet) {
       var h = sections[n] && sections[n].querySelector("h2");
       if (h) h.focus({ preventScroll: true });
       window.scrollTo({ top: 0 });
     }
-    if (n === 4 && !checked && !checking) runCheck();
+    if (n === 5 && !checked && !checking) runCheck();
   }
 
   next.addEventListener("click", function () {
     if (!validate(step)) return;
+    // From Who, the trusts are read first.
+    if (step === 2) { readTrusts(); return; }
     go(step + 1);
   });
   back.addEventListener("click", function () {
@@ -755,7 +883,8 @@
     if (job === null && e.target && e.target.id !== "password" && !e.target.closest("#ew, .run-label, #also")) save();
   }
   $("wiz-form").addEventListener("input", function (e) {
-    if (e.target && e.target.id === "domain") loadTrusted(false);
+    // Another domain: its trusts are read again.
+    if (e.target && e.target.id === "domain") tdClear();
     if (e.target && e.target.closest("#td-list")) tdCount();
     if (!(e.target && (e.target.id === "keep" || e.target.closest("#ew, .run-label, #also")))) {
       if (checked || !$("check-bad").hidden) resetCheck();
@@ -764,6 +893,7 @@
     keepAnswers(e);
   });
   $("wiz-form").addEventListener("change", function (e) {
+    if (e.target && e.target.type === "checkbox" && e.target.closest("#td-list")) tdSignIn(e.target);
     if (!(e.target && (e.target.id === "keep" || e.target.closest("#ew, .run-label, #also")))) {
       if (e.target && e.target.id === "ldaps") ldapsAuto = false; // the user's choice now
       if (checked) resetCheck();
@@ -776,7 +906,7 @@
   $("wiz-form").addEventListener("keydown", function (e) {
     if (e.key === "Enter" && e.target.tagName === "INPUT" && e.target.type !== "checkbox" && e.target.type !== "radio") {
       e.preventDefault();
-      if (step < 4) next.click();
+      if (step < 5) next.click();
     }
   });
 
@@ -811,7 +941,7 @@
   }
 
   function showRun() {
-    if (step !== 5) go(5, true);
+    if (step !== 6) go(6, true);
     view("run");
     if (!clock) { tick(); clock = setInterval(tick, 1000); }
   }
@@ -1222,13 +1352,13 @@
     } else if (j.status === "done") {
       render(j);
       mark(null);
-      progressTo(6, false);
+      progressTo(7, false);
       location.href = "/runs/" + encodeURIComponent(j.run);
     } else if (j.status === "ask") {
       // Collected, but where the run goes needs a choice: Analyze asks.
       location.href = "/analyze?job=" + encodeURIComponent(job);
     } else if (j.status === "stopped") {
-      go(5);
+      go(6);
       view("stopped");
       // Stopped with something read: kept for 24 hours, to resume.
       var kept = !!(j.collect && j.collect.resumable);
@@ -1250,7 +1380,7 @@
   // `resumable`: the read stopped and is kept to resume.
   // `log`: the collection's log, for Open log beside the error.
   function failed(message, resumable, log) {
-    go(5);
+    go(6);
     view("failed");
     var err = $("collect-error");
     err.textContent = "";
@@ -1328,7 +1458,7 @@
       if (!r) return;
       enable(true);
       if (!r.ok) {
-        if (r.data.step && r.data.step < 5) {
+        if (r.data.step && r.data.step < 6) {
           go(r.data.step);
           if (r.data.field) fieldError(r.data.field, r.data.error);
           else toast(r.data.error);
@@ -1339,6 +1469,7 @@
       }
       // The password has done its job in this page, and the answers too.
       $("password").value = "";
+      try { sessionStorage.setItem(SAVED_JOB, JSON.stringify({ job: r.data.job, state: kept() })); } catch (e) {}
       forget();
       stoppedFor = null;
       logLines = []; logSeen = 0; logLost = 0;
@@ -1388,7 +1519,15 @@
     go(toStep);
   }
   $("collect-restart").addEventListener("click", function () { restart(1); });
-  $("collect-retry").addEventListener("click", function () { restart(4); });
+  $("collect-retry").addEventListener("click", function () {
+    // The page forgot the password when the collection started.
+    if (answers().auth === "password" && !$("password").value) {
+      restart(2);
+      fieldError("password", "Enter the password again to continue.");
+      return;
+    }
+    restart(5);
+  });
   // A read that stopped: resumed, or started over, with the same answers.
   // The password is gone from the page once a collection starts: asked
   // for again first.
@@ -1401,7 +1540,7 @@
       input.value = "";
     }
     var typeAgain = answers().auth === "password" && !$("password").value;
-    restart(typeAgain ? 2 : 5);
+    restart(typeAgain ? 2 : 6);
     if (typeAgain) { fieldError("password", "Enter the password again to continue."); return; }
     begin(resume);
   }
@@ -1417,8 +1556,16 @@
   // A link's picks win over the answers kept for this tab.
   var resumeAt = existing || PICK.length ? 0 : restore();
   sync();
-  loadTrusted(true);
   if (existing) {
+    // The answers this collection started with, its trusts included, for
+    // Try again and Back.
+    try {
+      var snap = JSON.parse(sessionStorage.getItem(SAVED_JOB) || "null");
+      if (snap && snap.job === existing && snap.state && snap.state.v === SAVED_VERSION) {
+        apply(snap.state);
+        sync();
+      }
+    } catch (e) {}
     job = existing;
     var initial = parse(wiz.getAttribute("data-initial") || "{}");
     handle(initial.status ? initial : { status: "collecting" });

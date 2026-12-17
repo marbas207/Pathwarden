@@ -101,7 +101,7 @@ impl Default for IngestLimits {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct TrustInfo {
     pub source: String,
     pub target: String,
@@ -124,6 +124,34 @@ pub struct TrustInfo {
 }
 
 impl TrustInfo {
+    /// `source`'s record of the trust `t` (as a collector writes it), as
+    /// the ingest keeps it: `None` for a trust without the other domain's
+    /// SID, which the ingest skips too. `target` is its name, or empty
+    /// when the collector gives none.
+    pub fn from_raw(source: &str, source_sid: &str, t: &raw::RawTrust) -> Option<Self> {
+        if t.target_domain_sid.is_empty() {
+            return None;
+        }
+        Some(TrustInfo {
+            source: source.to_string(),
+            target: t
+                .target_domain_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(str::to_ascii_uppercase)
+                .unwrap_or_default(),
+            trust_type: t.kind(),
+            direction: t.direction(),
+            transitive: t.is_transitive,
+            sid_filtering: t.sid_filtering(),
+            selective_auth: t.selective_auth(),
+            source_sid: source_sid.to_string(),
+            target_sid: t.target_domain_sid.clone(),
+            trust_attributes: t.trust_attributes.as_u64(),
+        })
+    }
+
     /// Whether the trust stays inside one forest, by the same rule the
     /// graph's trust edges use ([`raw::is_same_forest_type`]).
     pub fn is_same_forest(&self) -> bool {

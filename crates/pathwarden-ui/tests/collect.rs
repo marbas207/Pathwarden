@@ -28,6 +28,8 @@ struct App {
     router: Router,
     state: Arc<AppState>,
     dir: PathBuf,
+    /// One browser session for the test's requests.
+    session: String,
 }
 
 impl Drop for App {
@@ -46,6 +48,7 @@ fn app(name: &str) -> App {
     let state = Arc::new(AppState::new(ws, Token::generate().unwrap(), PORT));
     App {
         router: router(state.clone()),
+        session: state.session_cookie(),
         state,
         dir,
     }
@@ -53,7 +56,14 @@ fn app(name: &str) -> App {
 
 impl App {
     fn cookie(&self) -> String {
-        self.state.session_cookie()
+        self.session.clone()
+    }
+
+    /// The test session's key for what the server keeps per session.
+    fn session_tag(&self) -> String {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(header::COOKIE, self.cookie().parse().unwrap());
+        pathwarden_ui::security::session_tag(&self.state, &h)
     }
 
     async fn send(&self, req: Request<Body>) -> (StatusCode, axum::http::HeaderMap, String) {
@@ -75,11 +85,21 @@ impl App {
     }
 
     async fn post(&self, uri: &str, body: Option<Value>) -> (StatusCode, Value, String) {
+        self.post_as(&self.cookie(), uri, body).await
+    }
+
+    /// [`App::post`] in the browser session `cookie`.
+    async fn post_as(
+        &self,
+        cookie: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value, String) {
         let mut req = Request::builder()
             .method(Method::POST)
             .uri(uri)
             .header(header::HOST, HOST)
-            .header(header::COOKIE, self.cookie())
+            .header(header::COOKIE, cookie)
             .header(header::ORIGIN, format!("http://{HOST}"));
         let body = match body {
             Some(v) => {
@@ -374,6 +394,27 @@ async fn the_api_needs_the_session_and_same_origin() {
         .body(Body::from("{}"))
         .unwrap();
     assert_eq!(a.send(req).await.0, StatusCode::FORBIDDEN);
+    // The Trusted domains step's reads: the session, and this origin.
+    for uri in ["/api/collect/trusts", "/api/collect/trusts/sign-in"] {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::HOST, HOST)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        assert_eq!(a.send(req).await.0, StatusCode::UNAUTHORIZED, "{uri}");
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::HOST, HOST)
+            .header(header::COOKIE, a.cookie())
+            .header(header::ORIGIN, "http://evil.example")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        assert_eq!(a.send(req).await.0, StatusCode::FORBIDDEN, "{uri}");
+    }
     // A form post (no JSON) is not accepted either.
     let req = Request::builder()
         .method(Method::POST)
@@ -437,7 +478,17 @@ async fn answers_are_checked_and_name_their_step() {
             "password",
         ),
     ] {
-        for uri in ["/api/collect/test", "/api/collect/start"] {
+        // Reading the trusts (Next on Who) checks the same answers.
+        let uris: &[&str] = if BUILTIN {
+            &[
+                "/api/collect/test",
+                "/api/collect/start",
+                "/api/collect/trusts",
+            ]
+        } else {
+            &["/api/collect/test", "/api/collect/start"]
+        };
+        for &uri in uris {
             let (s, v, text) = a.post(uri, Some(body.clone())).await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "{uri} {body}: {text}");
             assert_eq!(v["step"], step, "{body}");
@@ -490,7 +541,10 @@ async fn answers_are_checked_and_name_their_step() {
             )
             .await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
-        assert_eq!(v["field"], "collector");
+        assert_eq!(
+            (v["step"].clone(), v["field"].clone()),
+            (json!(4), json!("collector"))
+        );
         assert!(v["error"]
             .as_str()
             .unwrap()
@@ -527,6 +581,15 @@ async fn the_password_never_leaks() {
     } else {
         assert_eq!(s, StatusCode::BAD_REQUEST, "{text}");
     }
+
+    // Reading the trusts with them, and signing in to a trusted domain:
+    // whatever they answer, the password isn't in it.
+    let (_, _, text) = a.post("/api/collect/trusts", Some(form.clone())).await;
+    assert!(!text.contains(PW), "{text}");
+    let mut one = form.clone();
+    one["trusted"] = json!(["child.contoso.local"]);
+    let (_, _, text) = a.post("/api/collect/trusts/sign-in", Some(one)).await;
+    assert!(!text.contains(PW), "{text}");
 
     // A collection with the same answers fails at the connection, and
     // nothing it reports holds the password.
@@ -1116,6 +1179,12 @@ async fn several_domains_one_fails_and_the_rest_are_analyzed() {
         std::fs::write(trusts.join(format!("demo_{kind}.json")), text).unwrap();
     }
     a.analyze(&trusts).await;
+    // What the Trusted domains step offered for it.
+    a.state.jobs.offer_trusts(
+        &a.session_tag(),
+        "pathwarden.demo",
+        vec!["broken.invalid".into()],
+    );
     let form = json!({
         "domain": "pathwarden.demo", "auth": "current", "depth": "quick",
         "collector": "sharphound", "sharphound": fake.display().to_string(),
@@ -1173,75 +1242,252 @@ async fn several_domains_one_fails_and_the_rest_are_analyzed() {
     assert!(page.contains("&#39;s last run.") || page.contains("'s last run."));
 }
 
-/// The Collect page lists a domain's trusted domains from the last
-/// run that collected it, ticked when they can probably be read, and with
-/// the reason when they can't.
-#[tokio::test]
-async fn the_trusted_domains_of_the_last_run() {
-    let a = app("trusted");
-    // No run yet: nothing to list.
-    let (s, _, body) = a.get("/api/collect/trusted?domain=contoso.local").await;
-    assert_eq!(s, StatusCode::OK);
-    assert_eq!(
-        serde_json::from_str::<Value>(&body).unwrap(),
-        json!({ "domains": [] })
-    );
-    // A run of the synthetic data with a trust of each kind.
-    let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/trusts");
-    let job = a.analyze(&data).await;
+/// The domain's trusts as the stand-in directory lists them: the child
+/// domain, a forest trust whose other side isn't read, a one-way trust,
+/// and a trust no run of CONTOSO.LOCAL knows.
+fn lab_trusts() -> pathwarden_core::forest::DirectoryTrusts {
+    let record = |target: &str, sid: &str, kind: &str, direction: &str, attrs: u64| {
+        pathwarden_core::ingest::TrustInfo {
+            source: "CONTOSO.LOCAL".into(),
+            target: target.into(),
+            trust_type: kind.into(),
+            direction: direction.into(),
+            transitive: true,
+            sid_filtering: false,
+            selective_auth: Some(attrs & 0x10 != 0),
+            source_sid: "S-1-5-21-1000-1000-1000".into(),
+            target_sid: sid.into(),
+            trust_attributes: Some(attrs),
+        }
+    };
+    pathwarden_core::forest::DirectoryTrusts {
+        domain: "CONTOSO.LOCAL".into(),
+        sid: "S-1-5-21-1000-1000-1000".into(),
+        forest: vec!["contoso.local".into(), "child.contoso.local".into()],
+        records: vec![
+            record(
+                "CHILD.CONTOSO.LOCAL",
+                "S-1-5-21-2000-2000-2000",
+                "ParentChild",
+                "Bidirectional",
+                0x20,
+            ),
+            record(
+                "FABRIKAM.COM",
+                "S-1-5-21-3000-3000-3000",
+                "Forest",
+                "Bidirectional",
+                0x8,
+            ),
+            record(
+                "NORTHWIND.COM",
+                "S-1-5-21-6000-6000-6000",
+                "External",
+                "Outbound",
+                0x4,
+            ),
+            record(
+                "BRAAVOS.LOCAL",
+                "S-1-5-21-9000-9000-9000",
+                "External",
+                "Bidirectional",
+                0x4,
+            ),
+        ],
+    }
+}
 
-    let (s, _, body) = a.get("/api/collect/trusted?domain=Contoso.Local").await;
-    assert_eq!(s, StatusCode::OK);
-    let v: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(v["from"], "CONTOSO.LOCAL");
-    let doms = v["domains"].as_array().unwrap();
-    assert_eq!(doms.len(), 7, "{v}");
-    let pick = |n: &str| {
+type Checks = Vec<(String, anyhow::Result<pathwarden_collect::ConnectionCheck>)>;
+
+fn checked(
+    server: &str,
+    trusts: Option<Result<pathwarden_core::forest::DirectoryTrusts, String>>,
+) -> pathwarden_collect::ConnectionCheck {
+    pathwarden_collect::ConnectionCheck {
+        server: Some(server.into()),
+        trusts,
+        ..Default::default()
+    }
+}
+
+/// No domain controller here: the domain answers with [`lab_trusts`],
+/// each trusted domain but FABRIKAM.COM lets the account in.
+type Pick<'a> = &'a dyn Fn(&pathwarden_collect::ConnectionCheck) -> Vec<String>;
+
+fn lab_checks(req: &pathwarden_collect::CollectRequest, read: bool, pick: Pick) -> Checks {
+    let home = checked("dc01.contoso.local", read.then(|| Ok(lab_trusts())));
+    let trusted = pick(&home);
+    let mut out: Checks = vec![(req.domain.clone(), Ok(home))];
+    for t in &trusted {
+        let r = if t.eq_ignore_ascii_case("fabrikam.com") {
+            Err(pathwarden_collect::ConnectionError::new("rc=49 (invalidCredentials)").into())
+        } else {
+            Ok(checked(&format!("dc01.{}", t.to_ascii_lowercase()), None))
+        };
+        out.push((t.clone(), r));
+    }
+    out
+}
+
+fn unread_checks(req: &pathwarden_collect::CollectRequest, _: bool, _: Pick) -> Checks {
+    vec![(
+        req.domain.clone(),
+        Ok(checked(
+            "dc01.contoso.local",
+            Some(Err(
+                "The account isn't allowed to read the CN=System container.".into(),
+            )),
+        )),
+    )]
+}
+
+fn no_trust_checks(req: &pathwarden_collect::CollectRequest, _: bool, _: Pick) -> Checks {
+    let alone = pathwarden_core::forest::DirectoryTrusts {
+        domain: "CONTOSO.LOCAL".into(),
+        forest: vec!["contoso.local".into()],
+        ..Default::default()
+    };
+    vec![(
+        req.domain.clone(),
+        Ok(checked("dc01.contoso.local", Some(Ok(alone)))),
+    )]
+}
+
+fn refused_checks(req: &pathwarden_collect::CollectRequest, _: bool, _: Pick) -> Checks {
+    vec![(
+        req.domain.clone(),
+        Err(pathwarden_collect::ConnectionError::new("rc=49 (invalidCredentials)").into()),
+    )]
+}
+
+/// The Trusted domains step: the domain's trusts read just now, with no
+/// earlier run; again after a run, with what's new; when they can't be
+/// read; when there are none. A request keeps only what a read offered.
+#[tokio::test]
+async fn the_trusted_domains_step() {
+    let a = app("trusted");
+    let who = json!({
+        "domain": "contoso.local", "auth": "password", "user": "svc",
+        "password": "Step-Secret-3", "ldaps": true,
+    });
+    if !BUILTIN {
+        // Nothing here reads the directory: the step says so.
+        let (s, v, text) = a.post("/api/collect/trusts", Some(who.clone())).await;
+        assert_eq!(s, StatusCode::OK, "{text}");
+        assert!(v["unread"]
+            .as_str()
+            .unwrap()
+            .ends_with("doesn't include the built-in collector, which reads them."));
+        return;
+    }
+    a.state.jobs.set_trust_checks(lab_checks);
+
+    // The first time: no run of the domain on this computer.
+    let (s, v, text) = a.post("/api/collect/trusts", Some(who.clone())).await;
+    assert_eq!(s, StatusCode::OK, "{text}");
+    assert!(!text.contains("Step-Secret-3"));
+    assert_eq!(v["domain"], "contoso.local");
+    assert_eq!(v["again"], false);
+    assert!(v["unread"].is_null(), "{v}");
+    let doms = v["domains"].as_array().unwrap().clone();
+    let row = |n: &str| {
         doms.iter()
             .find(|d| d["name"] == n)
-            .unwrap_or_else(|| panic!("{n} in {v}"))
+            .unwrap_or_else(|| panic!("{n} in {doms:?}"))
             .clone()
     };
-    assert_eq!(pick("CHILD.CONTOSO.LOCAL")["pick"], "on");
-    // Their own trust records aren't in the run: selective authentication
-    // unknown, so offered unticked (lab item 53).
-    assert_eq!(pick("FABRIKAM.COM")["pick"], "maybe");
+    let child = row("CHILD.CONTOSO.LOCAL");
+    assert_eq!(child["pick"], "on");
+    assert_eq!(child["ticked"], true);
     assert_eq!(
-        pick("FABRIKAM.COM")["why"],
-        "Your account may not be allowed to sign in there."
+        child["line"],
+        "Pathwarden signed in through dc01.child.contoso.local."
     );
-    assert_eq!(pick("TAILSPIN.COM")["pick"], "maybe");
-    assert_eq!(pick("WINGTIP.COM")["pick"], "maybe");
-    assert_eq!(pick("NORTHWIND.COM")["pick"], "off");
+    let fabrikam = row("FABRIKAM.COM");
+    assert_eq!(fabrikam["pick"], "maybe");
+    assert_eq!(fabrikam["ticked"], false);
     assert_eq!(
-        pick("NORTHWIND.COM")["why"],
+        fabrikam["line"],
+        "Your account may not be allowed to sign in here. Tick it and Pathwarden will try."
+    );
+    assert_eq!(row("NORTHWIND.COM")["pick"], "off");
+    assert_eq!(
+        row("NORTHWIND.COM")["line"],
         "This trust doesn't let accounts from your domain in."
     );
-    // The run saved what it didn't collect, for Run details.
-    let summary = a.state.ws().summary(&job).unwrap();
-    assert_eq!(summary.not_collected.as_ref().map(Vec::len), Some(7));
-    // A request keeps only the domains the page offers: a domain the
-    // trusts don't list, or one that can't be collected, is dropped, with
-    // its domain controller. The ticked one's is checked as typed (step 1);
-    // without it, the next problem is the user (step 2), not the domains.
-    let form = |servers: Value| {
+    assert!(doms.iter().all(|d| d["new"] == false));
+
+    // Ticking the Maybe one signs in to it then and there.
+    let mut one = who.clone();
+    one["trusted"] = json!(["fabrikam.com"]);
+    let (s, v, text) = a.post("/api/collect/trusts/sign-in", Some(one)).await;
+    assert_eq!(s, StatusCode::OK, "{text}");
+    assert_eq!(v["signed_in"], false);
+    assert_eq!(v["line"], "The domain controller refused the sign-in.");
+    let mut one = who.clone();
+    one["trusted"] = json!(["braavos.local"]);
+    let (_, v, _) = a.post("/api/collect/trusts/sign-in", Some(one)).await;
+    assert_eq!(v["signed_in"], true, "{v}");
+    // Only a domain the read offered.
+    for name in ["evil.example", "northwind.com"] {
+        let mut one = who.clone();
+        one["trusted"] = json!([name]);
+        let (s, _, _) = a.post("/api/collect/trusts/sign-in", Some(one)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{name}");
+    }
+
+    // A "Collect them" link's pick across a forest trust: offered as Maybe
+    // (the read can't see the other side), signed in to, and ticked.
+    let mut link = who.clone();
+    link["ticked"] = json!(["braavos.local"]);
+    let (_, v, text) = a.post("/api/collect/trusts", Some(link)).await;
+    let braavos = v["domains"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "BRAAVOS.LOCAL")
+        .unwrap()
+        .clone();
+    assert_eq!(braavos["pick"], "maybe", "{text}");
+    assert_eq!(
+        (braavos["signed_in"].clone(), braavos["ticked"].clone()),
+        (json!(true), json!(true)),
+        "{text}"
+    );
+
+    // A request may tick only domains this session's read offered. A
+    // ticked one's domain controller is checked as typed (step 3).
+    let form = |trusted: Value, servers: Value| {
         json!({
             "domain": "contoso.local", "auth": "password", "user": "",
-            "trusted": ["child.contoso.local", "evil.example", "NORTHWIND.COM"],
-            "trusted_servers": servers,
+            "trusted": trusted, "trusted_servers": servers,
         })
+    };
+    let read_again = |v: &Value| {
+        assert_eq!(
+            (v["step"].clone(), v["field"].clone()),
+            (json!(2), json!("auth")),
+            "{v}"
+        );
+        assert!(v["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("Pathwarden has to read this domain's trusts again"));
     };
     for uri in ["/api/collect/test", "/api/collect/start"] {
         let (s, v, text) = a
             .post(
                 uri,
-                Some(form(json!({ "CHILD.CONTOSO.LOCAL": "dc01 --evil" }))),
+                Some(form(
+                    json!(["child.contoso.local"]),
+                    json!({ "CHILD.CONTOSO.LOCAL": "dc01 --evil" }),
+                )),
             )
             .await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{text}");
         assert_eq!(
             (v["step"].clone(), v["field"].clone()),
-            (json!(1), json!("trusted"))
+            (json!(3), json!("trusted"))
         );
         assert!(
             v["error"]
@@ -1250,27 +1496,108 @@ async fn the_trusted_domains_of_the_last_run() {
                 .starts_with("CHILD.CONTOSO.LOCAL's domain controller"),
             "{text}"
         );
-        let (s, v, text) = a
-            .post(
-                uri,
-                Some(form(
-                    json!({ "evil.example": "x y", "northwind.com": "x y" }),
-                )),
-            )
+        // Offered: the next problem is the user, not the domains.
+        let (_, v, text) = a
+            .post(uri, Some(form(json!(["child.contoso.local"]), json!({}))))
             .await;
-        assert_eq!(s, StatusCode::BAD_REQUEST, "{text}");
         assert_eq!(v["field"], "user", "{text}");
+        // One it didn't offer, or one that can't be collected: refused,
+        // never dropped.
+        for bad in ["evil.example", "NORTHWIND.COM"] {
+            let (s, v, _) = a
+                .post(
+                    uri,
+                    Some(form(json!(["child.contoso.local", bad]), json!({}))),
+                )
+                .await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+            read_again(&v);
+        }
     }
-    // Another domain: nothing.
-    let (_, _, body) = a.get("/api/collect/trusted?domain=elsewhere.local").await;
+    // Another browser session read nothing: its own request is refused.
+    let other_session = a.state.session_cookie();
+    let (_, v, _) = a
+        .post_as(
+            &other_session,
+            "/api/collect/test",
+            Some(form(json!(["child.contoso.local"]), json!({}))),
+        )
+        .await;
+    read_again(&v);
+    // A domain whose trusts weren't read here: read them again first.
+    let mut other = form(json!(["child.elsewhere.local"]), json!({}));
+    other["domain"] = json!("elsewhere.local");
+    let (s, v, _) = a.post("/api/collect/test", Some(other)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    read_again(&v);
+
+    // The second time: a run of the domain is on this computer. Nothing it
+    // collected was chosen, so nothing is ticked; a trust it didn't know
+    // says so.
+    let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/trusts");
+    a.analyze(&data).await;
+    let (_, v, text) = a.post("/api/collect/trusts", Some(who.clone())).await;
+    assert_eq!(v["again"], true, "{text}");
+    let doms = v["domains"].as_array().unwrap().clone();
+    let row = |n: &str| doms.iter().find(|d| d["name"] == n).unwrap().clone();
+    assert_eq!(row("BRAAVOS.LOCAL")["new"], true);
+    assert_eq!(row("CHILD.CONTOSO.LOCAL")["new"], false);
+    assert_eq!(row("CHILD.CONTOSO.LOCAL")["ticked"], false);
+    // The page's own ticks, read again, are kept where they work.
+    let mut again = who.clone();
+    again["ticked"] = json!(["child.contoso.local", "fabrikam.com"]);
+    let (_, v, _) = a.post("/api/collect/trusts", Some(again)).await;
+    let ticked: Vec<&str> = v["domains"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["ticked"] == true)
+        .map(|d| d["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(ticked, ["CHILD.CONTOSO.LOCAL"]);
+
+    // The trusts couldn't be read: the domain alone, and why.
+    a.state.jobs.set_trust_checks(unread_checks);
+    let (_, v, _) = a.post("/api/collect/trusts", Some(who.clone())).await;
     assert_eq!(
-        serde_json::from_str::<Value>(&body).unwrap()["domains"],
-        json!([])
+        v["unread"],
+        "Pathwarden couldn't read this domain's trusts, so it will collect only contoso.local. \
+         The account isn't allowed to read the CN=System container."
     );
-    // The page has the list's place on step 1, and the confirmation says
-    // the authorization line.
+    assert_eq!(v["domains"], json!([]));
+    // ... and a tick kept from before is refused, never dropped.
+    let (_, v, _) = a
+        .post(
+            "/api/collect/start",
+            Some(form(json!(["child.contoso.local"]), json!({}))),
+        )
+        .await;
+    read_again(&v);
+
+    // No trusts at all: an empty list, and the page passes over the step.
+    a.state.jobs.set_trust_checks(no_trust_checks);
+    let (_, v, _) = a.post("/api/collect/trusts", Some(who.clone())).await;
+    assert!(v["unread"].is_null() && v["domains"] == json!([]), "{v}");
+
+    // The sign-in to the domain itself refused: said on the Who step, at
+    // the password.
+    a.state.jobs.set_trust_checks(refused_checks);
+    let (s, v, _) = a.post("/api/collect/trusts", Some(who.clone())).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        (v["step"].clone(), v["field"].clone()),
+        (json!(2), json!("password"))
+    );
+
+    // The page has the step after Who, and the confirmation says the
+    // authorization line.
     let (_, _, page) = a.get("/collect").await;
-    assert!(page.contains(r#"<fieldset class="field" id="trusted" hidden>"#));
+    assert!(page.contains(
+        r#"<section class="wiz-step card" data-step="3" aria-labelledby="s3-title" hidden>"#
+    ));
+    assert!(page.contains("Which trusted domains should it collect too?"));
+    assert!(page.contains(r#"<span class="sp-l">Trusted domains</span>"#));
+    assert!(page.find(r#"data-step="2""#).unwrap() < page.find(r#"data-step="3""#).unwrap());
     assert!(page.contains(r#"<dialog id="doms-dialog""#));
     assert!(page.contains("Only collect from domains you are authorized to assess."));
 }
