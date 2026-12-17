@@ -605,6 +605,14 @@ pub fn targeted_with(
             );
         }
     }
+    // Each other account's password from its own variable: two domains
+    // that would share one are refused before anything is asked.
+    let with_users: Vec<&str> = read
+        .iter()
+        .filter(|d| users.contains_key(*d))
+        .map(String::as_str)
+        .collect();
+    distinct_password_vars(&with_users)?;
     for d in &read {
         let server = named.get(d).cloned().or_else(|| {
             if plain.is_some() && read.len() == 1 {
@@ -796,6 +804,23 @@ pub(crate) fn domain_password_env(domain: &str) -> String {
         })
         .collect();
     format!("{}{d}", pathwarden_core::keystore::COLLECT_PASSWORD_PREFIX)
+}
+
+/// Refuses two domains whose passwords would come from the same variable
+/// (`a.b-c` and `a.b.c` are both `..._A_B_C`).
+pub(crate) fn distinct_password_vars(domains: &[&str]) -> Result<()> {
+    let mut seen: Vec<(String, &str)> = Vec::new();
+    for d in domains {
+        let var = domain_password_env(d);
+        if let Some((_, other)) = seen.iter().find(|(v, _)| *v == var) {
+            bail!(
+                "{other} and {d} would both take their password from {var}; give another \
+                 account for only one of them with --domain-user"
+            );
+        }
+        seen.push((var, d));
+    }
+    Ok(())
 }
 
 /// The password of `user`, the account for `domain`: from its variable,
@@ -1055,4 +1080,31 @@ The {} up to the latest run: {} of {}. `--range all` shows every run.",
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod domain_password_tests {
+    use super::*;
+
+    #[test]
+    fn each_domain_has_its_own_password_variable() {
+        assert_eq!(
+            domain_password_env("fabrikam.local"),
+            "PATHWARDEN_COLLECT_PASSWORD_FABRIKAM_LOCAL"
+        );
+        assert_eq!(
+            domain_password_env("north-wind.local."),
+            "PATHWARDEN_COLLECT_PASSWORD_NORTH_WIND_LOCAL"
+        );
+        assert!(distinct_password_vars(&["fabrikam.local", "emea.contoso.local"]).is_ok());
+        let err = distinct_password_vars(&["a.b-c.local", "a.b.c.local"])
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "a.b-c.local and a.b.c.local would both take their password from \
+             PATHWARDEN_COLLECT_PASSWORD_A_B_C_LOCAL; give another account for only one of \
+             them with --domain-user"
+        );
+    }
 }

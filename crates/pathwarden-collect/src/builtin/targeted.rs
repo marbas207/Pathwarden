@@ -193,6 +193,19 @@ pub(crate) fn run(
                 nc: contexts.domain.clone(),
                 wanted_nc: domain_dn(&job.domain),
             };
+            // A domain controller of another domain: nothing it says of
+            // this one counts, and it is never remembered for it.
+            if !home.is_wanted() {
+                let why = ConnectionError::new(format!(
+                    "{dc_fqdn} is a domain controller for {}, not {}",
+                    home.nc.as_deref().unwrap_or_default(),
+                    home.wanted_nc
+                ));
+                let message = why.message();
+                refused = Some(why);
+                close(ldap, driver).await;
+                return Err(message);
+            }
             // The forest's NetBIOS names, for the accounts the computers
             // store (`DOMAIN\user`).
             let netbios = match (&contexts.configuration, stored_wanted) {
@@ -463,6 +476,17 @@ impl DcHome {
         self.nc
             .as_deref()
             .is_some_and(|nc| same_dn(nc, &self.wanted_nc))
+    }
+}
+
+impl DcHome {
+    /// Whether the domain controller holds the domain asked for: its
+    /// naming context is that domain's. Not known (no RootDSE answer): yes,
+    /// as before; each object's lookup is still checked ([`DcHome::holds`]).
+    pub fn is_wanted(&self) -> bool {
+        self.nc
+            .as_deref()
+            .is_none_or(|nc| same_dn(nc, &self.wanted_nc))
     }
 }
 
@@ -1523,6 +1547,10 @@ mod lookup_tests {
             wanted_nc: "DC=essos,DC=local".into(),
         };
         assert!(spaced.holds("2B9A4F6C-0E2A-4B8D-9E55-1C2D3E4F5A6B"));
+        // Its domain is the one asked for: read. Another's: not read at all.
+        assert!(spaced.is_wanted());
+        assert!(!wrong.is_wanted());
+        assert!(unknown.is_wanted());
     }
 
     #[test]

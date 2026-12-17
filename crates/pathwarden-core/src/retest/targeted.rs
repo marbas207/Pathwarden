@@ -1115,10 +1115,14 @@ impl Slice {
                 },
             });
         }
+        // An object whose domain isn't known was read with the domain that
+        // has the most of the finding's objects: "no such object" there
+        // proves nothing of it either. Not returned, never deleted.
+        let known = self.domain_names();
         merge.deleted = hosts
             .deleted
             .iter()
-            .filter(|id| !unread_ids.contains(id.as_str()))
+            .filter(|id| !unread_ids.contains(id.as_str()) && known.contains_key(id.as_str()))
             .cloned()
             .collect();
         // What to say of the domains not read.
@@ -2124,6 +2128,31 @@ mod tests {
                 "Couldn't reach northwind.local."
             ]
         );
+    }
+
+    /// An object whose domain isn't known (no domain, a domain SID the
+    /// slice has no domain for) is never taken as deleted, even when the
+    /// directory answers "no such object": it can't make a finding fixed.
+    #[test]
+    fn an_object_of_no_known_domain_is_never_deleted() {
+        let mut s = slice();
+        let f = fp(&s, "PW-002");
+        for n in s.nodes.iter_mut().filter(|n| n.id == SVC_SYNC) {
+            n.domain = None;
+            n.domain_sid = Some("S-1-5-21-9-9-9".into());
+        }
+        assert_eq!(s.domain_of(SVC_SYNC), None);
+        let ids = refresh_of(&s, &f);
+        let rest: Vec<String> = ids.iter().filter(|i| *i != SVC_SYNC).cloned().collect();
+        let gone = reread(&rest, |_| {});
+        let reads = HostReads {
+            deleted: vec![SVC_SYNC.into()],
+            ..reads_of(vec![read("contoso.local")])
+        };
+        let r = s.retest_with(&f, &gone, &reads, NOW).unwrap();
+        assert_eq!(r.verdict, Verdict::CantTell, "{r:?}");
+        assert!(r.missing.is_empty(), "{r:?}");
+        assert_eq!(r.hidden, ["SVC_SYNC@CONTOSO.LOCAL"]);
     }
 
     #[test]

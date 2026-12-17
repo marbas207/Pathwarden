@@ -687,14 +687,16 @@ fn retest_targeted_across_a_forest_trust() {
     let out = stdout(&o);
     assert_eq!(o.status.code(), Some(3), "{out}{}", err(&o));
     assert!(out.contains("CAN'T TELL"), "{out}");
+    // Each said once.
     assert!(
-        out.contains("contoso.local: couldn't reach 127.0.0.1"),
+        out.contains("Couldn't reach contoso.local (127.0.0.1)"),
         "{out}"
     );
     assert!(
-        out.contains("northwind.local: couldn't reach 127.0.0.1"),
+        out.contains("Couldn't reach northwind.local (127.0.0.1)"),
         "{out}"
     );
+    assert!(!out.contains("couldn't reach 127.0.0.1"), "{out}");
     for secret in ["Shared-Secret-20", "Own-Secret-20"] {
         assert!(!out.contains(secret) && !err(&o).contains(secret));
     }

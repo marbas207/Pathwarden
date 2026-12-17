@@ -199,9 +199,33 @@ impl DomainRecord {
 }
 
 /// One line per domain a result read: "fabrikam.local: couldn't reach
-/// dc01.fabrikam.local", "contoso.local: read".
+/// dc01.fabrikam.local", "contoso.local: read". A domain a detail
+/// already says couldn't be reached is left out: said once.
 pub fn domain_lines(rec: &RetestRecord) -> Vec<String> {
-    rec.domains.iter().map(|d| d.read().line()).collect()
+    let reads: Vec<targeted::DomainRead> = rec.domains.iter().map(DomainRecord::read).collect();
+    lines_not_in(&reads, &rec.details)
+}
+
+/// The lines of `reads` that `details` don't already say: a domain not
+/// reached whose "Couldn't reach <domain>" is among the details is left
+/// out; "<domain>: read" always stays.
+fn lines_not_in(reads: &[targeted::DomainRead], details: &[String]) -> Vec<String> {
+    let said = |domain: &str| {
+        let head = format!("Couldn't reach {domain}");
+        details.iter().any(|x| {
+            x.strip_prefix(&head).is_some_and(|rest| {
+                rest.is_empty()
+                    || rest == "."
+                    || rest.starts_with(". ")
+                    || rest.starts_with([' ', '('])
+            })
+        })
+    };
+    reads
+        .iter()
+        .filter(|d| d.reached || !said(&d.domain))
+        .map(|d| d.line())
+        .collect()
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -1388,10 +1412,14 @@ async fn retest(
     form.from_history = summary.shared.is_some();
     form.home = home_domain(&summary);
     // The password typed for it never reaches the log.
-    let masked = form
+    // Nor does any domain's own password.
+    let masked: Vec<_> = form
         .password
-        .as_ref()
-        .map(|p| pathwarden_core::redact::mask_while(p.expose()));
+        .iter()
+        .chain(form.domains.iter().filter_map(|d| d.password.as_ref()))
+        .filter(|p| !p.is_empty())
+        .map(|p| pathwarden_core::redact::mask_while(p.expose()))
+        .collect();
     let in_log = log.clone();
     let done = tokio::task::spawn_blocking(move || {
         let _in = in_log.as_ref().map(|l| l.enter());
@@ -1820,7 +1848,7 @@ pub fn targeted(
         let _ = std::fs::remove_dir_all(&out);
         // Nothing was read: nothing is recorded.
         let details: Vec<String> = domain_reads.iter().map(|d| d.not_read_words()).collect();
-        let lines: Vec<String> = domain_reads.iter().map(|d| d.line()).collect();
+        let lines = lines_not_in(&domain_reads, &details);
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
             serde_json::json!({
@@ -1984,6 +2012,28 @@ mod tests {
         assert_eq!(log.results.len(), KEEP_PER_FINDING);
         assert_eq!(log.results.last().unwrap().at, 24);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A domain not reached is said once: by the detail when there is one.
+    #[test]
+    fn an_unreached_domain_is_said_once() {
+        let d = |domain: &str, reached: bool| targeted::DomainRead {
+            domain: domain.into(),
+            server: Some(format!("dc01.{domain}")),
+            reached,
+            why: None,
+        };
+        let reads = [d("a.local", true), d("b.local", false), d("c.local", false)];
+        let details = vec![
+            "Couldn't reach b.local (dc01.b.local). The domain controller refused the connection."
+                .to_string(),
+            "Couldn't reach c.local.extra.local.".to_string(),
+        ];
+        assert_eq!(
+            lines_not_in(&reads, &details),
+            ["a.local: read", "c.local: couldn't reach dc01.c.local"]
+        );
+        assert_eq!(lines_not_in(&reads[..2], &[]).len(), 2);
     }
 
     #[test]

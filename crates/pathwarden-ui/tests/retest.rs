@@ -1290,12 +1290,12 @@ async fn a_finding_across_a_forest_trust_reads_each_domain_from_its_own_dc() {
             .any(|d| d.starts_with("Couldn't reach northwind.local (dc9.northwind.local")),
         "{rec:?}"
     );
+    // Said once: by the detail, not again by a domain line.
+    assert_eq!(retest_ui::domain_lines(&rec), ["contoso.local: read"]);
+    let json = retest_ui::result_json(&rec);
     assert_eq!(
-        retest_ui::domain_lines(&rec),
-        [
-            "contoso.local: read",
-            "northwind.local: couldn't reach dc9.northwind.local"
-        ]
+        json["domain_lines"],
+        serde_json::json!(["contoso.local: read"])
     );
     assert!(rec.details.iter().all(|d| !d.contains("svc")), "{rec:?}");
 
@@ -1309,7 +1309,9 @@ async fn a_finding_across_a_forest_trust_reads_each_domain_from_its_own_dc() {
     let (code, body) = targeted(ws, &dir, form(vec![northwind_dc()]), &fake).unwrap_err();
     assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(body["verdict"], "cant_tell", "{body}");
-    assert_eq!(body["domain_lines"].as_array().unwrap().len(), 2, "{body}");
+    // Each domain said once, by its detail.
+    assert_eq!(body["details"].as_array().unwrap().len(), 2, "{body}");
+    assert_eq!(body["domain_lines"], serde_json::json!([]), "{body}");
     assert_eq!(retest_ui::load_log(&dir).results.len(), before);
 
     // Only one of its domains (--domain): the other isn't read, so it
@@ -1354,12 +1356,21 @@ async fn a_finding_across_a_forest_trust_reads_each_domain_from_its_own_dc() {
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     let j: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(j["verdict"], "cant_tell", "{body}");
-    assert_eq!(
-        j["domain_lines"],
-        serde_json::json!([
-            "contoso.local: couldn't reach 127.0.0.1",
-            "northwind.local: couldn't reach 127.0.0.1"
-        ])
+    assert_eq!(j["domain_lines"], serde_json::json!([]), "{body}");
+    let details = j["details"].as_array().unwrap();
+    assert!(
+        details[0]
+            .as_str()
+            .unwrap()
+            .starts_with("Couldn't reach contoso.local (127.0.0.1)"),
+        "{body}"
+    );
+    assert!(
+        details[1]
+            .as_str()
+            .unwrap()
+            .starts_with("Couldn't reach northwind.local (127.0.0.1)"),
+        "{body}"
     );
     assert!(!body.contains("Trust-Secret-20"), "{body}");
     assert_eq!(retest_ui::load_log(&dir).results.len(), before + 1);
