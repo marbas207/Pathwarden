@@ -1385,3 +1385,91 @@ async fn a_finding_across_a_forest_trust_reads_each_domain_from_its_own_dc() {
     assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
     assert!(body.contains("no objects in fabrikam.com"), "{body}");
 }
+
+const DC01: &str = "S-1-5-21-1000-1000-1000-1000";
+
+/// The forest fixture with LAPS on DC01, and JDOE allowed to read its
+/// password when `granted`.
+fn laps_forest(dir: &Path, name: &str, granted: bool) -> PathBuf {
+    let out = dir.join(name);
+    std::fs::create_dir_all(&out).unwrap();
+    for e in std::fs::read_dir(testdata("forest")).unwrap().flatten() {
+        let text = std::fs::read_to_string(e.path()).unwrap();
+        let mut doc: serde_json::Value =
+            serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap();
+        if doc["meta"]["type"] == "computers" {
+            for c in doc["data"].as_array_mut().unwrap() {
+                if c["ObjectIdentifier"] == DC01 {
+                    c["Properties"]["haslaps"] = true.into();
+                    c["Aces"] = if granted {
+                        serde_json::json!([{
+                            "PrincipalSID": "S-1-5-21-1000-1000-1000-1102",
+                            "PrincipalType": "User",
+                            "RightName": "ReadLAPSPassword",
+                            "IsInherited": false
+                        }])
+                    } else {
+                        serde_json::json!([])
+                    };
+                }
+            }
+        }
+        std::fs::write(out.join(e.file_name()), doc.to_string()).unwrap();
+    }
+    out
+}
+
+/// #22: a ReadLAPSPassword finding re-read without the forest's schema
+/// GUIDs (the collector then sees no such right) is "can't tell", and
+/// says why; with them, a grant really taken away is fixed, and one still
+/// there still open.
+#[tokio::test]
+async fn a_laps_grant_read_without_the_schema_is_never_fixed() {
+    use pathwarden_collect::FixedRefresher;
+    use pathwarden_core::retest::Verdict;
+    use pathwarden_ui::retest_ui::targeted;
+    if !pathwarden_ui::collect::BUILTIN {
+        return;
+    }
+    let _api = RETEST_API.lock().await;
+    let a = app("laps");
+    let granted = laps_forest(&a.dir, "granted", true);
+    let removed = laps_forest(&a.dir, "removed", false);
+    let run = a.analyze(&granted).await;
+    let ws = &a.state.workspace;
+    let dir = ws.run_dir(&run).unwrap();
+    let analysis =
+        pathwarden_core::analyze::run(&[&granted], &Default::default(), &[], &mut |_| {}).unwrap();
+    let fp = analysis
+        .findings
+        .iter()
+        .find(|f| {
+            f.path.as_ref().is_some_and(|p| {
+                p.steps
+                    .iter()
+                    .any(|s| s.edge == pathwarden_core::model::EdgeKind::ReadLapsPassword)
+            })
+        })
+        .expect("a ReadLAPSPassword finding")
+        .fingerprint
+        .clone();
+
+    let mut fake = FixedRefresher::new(&removed, vec![]);
+    fake.schema_unread = vec!["contoso.local".into()];
+    let rec = targeted(ws, &dir, form(&fp, true), &fake).unwrap();
+    assert_eq!(rec.verdict, Verdict::CantTell, "{rec:?}");
+    assert_eq!(
+        rec.details,
+        [pathwarden_core::retest::targeted::schema_unread_words(
+            "contoso.local"
+        )]
+    );
+
+    let fake = FixedRefresher::new(&removed, vec![]);
+    let rec = targeted(ws, &dir, form(&fp, true), &fake).unwrap();
+    assert_eq!(rec.verdict, Verdict::Fixed, "{rec:?}");
+
+    let fake = FixedRefresher::new(&granted, vec![]);
+    let rec = targeted(ws, &dir, form(&fp, true), &fake).unwrap();
+    assert_eq!(rec.verdict, Verdict::StillOpen, "{rec:?}");
+}

@@ -151,6 +151,14 @@ path, with the built-in collector, as the current Windows account. With
 `PATHWARDEN_COLLECT_PASSWORD`. For an auditor's record, use
 [evidence packs](evidence.md).
 
+A right on one attribute (ReadLAPSPassword, AddKeyCredentialLink,
+WriteSPN) is told apart by that attribute's GUID in the forest's schema, so
+`retest targeted` reads those GUIDs too. When it can't, a right missing from
+the re-read isn't taken as removed: the finding is **Can't tell**, and the
+result says "fabrikam.local's schema couldn't be read, so its
+ReadLAPSPassword, AddKeyCredentialLink and WriteSPN rights can't be
+checked."
+
 ### Findings in another domain or forest
 
 A finding's objects can be in several domains: a trusted domain, or a

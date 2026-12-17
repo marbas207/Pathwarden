@@ -144,6 +144,25 @@ fn recorded_on_target(kind: EdgeKind) -> bool {
     )
 }
 
+/// Rights granted on one attribute, which the collector tells apart by
+/// the attribute's GUID in the forest's schema: read without it, their
+/// absence proves nothing ([`DomainRead::schema_unread`]).
+fn attribute_bound(kind: EdgeKind) -> bool {
+    matches!(
+        kind,
+        EdgeKind::ReadLapsPassword | EdgeKind::AddKeyCredentialLink | EdgeKind::WriteSpn
+    )
+}
+
+/// The sentence for a domain whose schema couldn't be read, so the rights
+/// on single attributes there can't be checked.
+pub fn schema_unread_words(domain: &str) -> String {
+    format!(
+        "{domain}'s schema couldn't be read, so its ReadLAPSPassword, AddKeyCredentialLink \
+         and WriteSPN rights can't be checked."
+    )
+}
+
 /// Edges recorded on the source's directory entry.
 fn recorded_on_source(kind: EdgeKind) -> bool {
     matches!(kind, EdgeKind::AllowedToDelegate | EdgeKind::HasSidHistory)
@@ -318,6 +337,11 @@ pub struct DomainRead {
     /// Why it wasn't read, in a sentence (or the collector's words).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// It was read, but not its forest's schema GUIDs: the rights granted
+    /// on single attributes (ReadLAPSPassword, AddKeyCredentialLink,
+    /// WriteSPN) were parsed without them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub schema_unread: bool,
 }
 
 impl DomainRead {
@@ -904,7 +928,9 @@ impl Slice {
             if derived(*kind)
                 || deleted.contains(from.as_str())
                 || deleted.contains(to.as_str())
-                || (recorded_on_target(*kind) && found.contains(to))
+                || (recorded_on_target(*kind)
+                    && found.contains(to)
+                    && !(attribute_bound(*kind) && hosts.keep_attr.contains(to)))
                 || (recorded_on_source(*kind) && found.contains(from))
                 || (*kind == EdgeKind::HasSession && stale_session(from))
                 || (local_group_edge(*kind) && stale_group(to))
@@ -1119,6 +1145,38 @@ impl Slice {
         // has the most of the finding's objects: "no such object" there
         // proves nothing of it either. Not returned, never deleted.
         let known = self.domain_names();
+        // A domain read without its schema GUIDs: the rights on single
+        // attributes of its objects can't be told gone, so the slice's stay
+        // until the finding is shown to stand without them.
+        let no_schema: Vec<&str> = hosts
+            .domains
+            .iter()
+            .filter(|d| d.reached && d.schema_unread)
+            .map(|d| d.domain.as_str())
+            .collect();
+        merge.keep_attr = sf
+            .refresh
+            .iter()
+            .filter(|id| {
+                known
+                    .get(id.as_str())
+                    .is_some_and(|d| no_schema.iter().any(|n| n.eq_ignore_ascii_case(d)))
+            })
+            .cloned()
+            .collect();
+        // The domains of the slice's rights that were kept: those said.
+        let mut kept_attr: Vec<String> = Vec::new();
+        for SliceEdge(_, b, kind, _) in &self.edges {
+            let to = &self.nodes[*b as usize].id;
+            if attribute_bound(*kind) && merge.keep_attr.contains(to) {
+                if let Some(d) = known.get(to.as_str()) {
+                    if !kept_attr.contains(d) {
+                        kept_attr.push(d.clone());
+                    }
+                }
+            }
+        }
+        kept_attr.sort();
         merge.deleted = hosts
             .deleted
             .iter()
@@ -1201,12 +1259,16 @@ impl Slice {
         };
         let mut still = evaluate(&merged.graph);
         let mut cant_tell = None;
-        if still.is_some() && (!unread.is_empty() || !merged.hidden.is_empty()) {
-            // Without what the slice had of the computers not read, and of
-            // the objects not returned: there with only what was read is
-            // still open.
+        if still.is_some()
+            && (!unread.is_empty() || !merged.hidden.is_empty() || !kept_attr.is_empty())
+        {
+            // Without what the slice had of the computers not read, of
+            // the objects not returned, and of the rights on single
+            // attributes read without the schema: there with only what was
+            // read is still open.
             let mut without = merge.clone();
             without.hidden_as_deleted = true;
+            without.keep_attr.clear();
             for (h, _) in &unread {
                 if h.sessions {
                     without.drop_sessions.insert(h.id.clone());
@@ -1222,6 +1284,7 @@ impl Slice {
             if still.is_none() {
                 let mut words = not_read_words(false);
                 words.extend(hidden_words(&hidden_read));
+                words.extend(kept_attr.iter().map(|d| schema_unread_words(d)));
                 if !unread.is_empty() {
                     words.extend(unread_words(&unread, needed.len(), hosts));
                 }
@@ -1372,6 +1435,10 @@ pub struct HostMerge {
     /// Objects not returned and not said to be deleted are taken as
     /// deleted too (to see whether the finding stands without them).
     pub hidden_as_deleted: bool,
+    /// Re-read objects whose domain's schema GUIDs weren't read: the
+    /// slice's rights on single attributes of them stay, beside what was
+    /// read ([`DomainRead::schema_unread`]).
+    pub keep_attr: HashSet<String>,
 }
 
 impl Slice {
@@ -1983,6 +2050,7 @@ mod tests {
             server: Some(format!("dc01.{domain}")),
             reached: true,
             why: None,
+            schema_unread: false,
         }
     }
 
@@ -2073,6 +2141,7 @@ mod tests {
             server: Some("dc01.northwind.local".into()),
             reached: false,
             why: Some("connection refused".into()),
+            schema_unread: false,
         };
         let mut reads = reads_of(vec![read("contoso.local"), down]);
         // Even with "no such object" for northwind's objects.
@@ -2155,6 +2224,170 @@ mod tests {
         assert_eq!(r.hidden, ["SVC_SYNC@CONTOSO.LOCAL"]);
     }
 
+    const DC01: &str = "S-1-5-21-1000-1000-1000-1000";
+    const JDOE: &str = "S-1-5-21-1000-1000-1000-1102";
+
+    /// The forest fixture with LAPS on DC01 and JDOE allowed to read its
+    /// password, in a folder of its own.
+    fn laps_forest() -> &'static std::path::Path {
+        static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+        DIR.get_or_init(|| {
+            let dir = std::env::temp_dir().join(format!("pw-laps-forest-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            for e in std::fs::read_dir(forest()).unwrap().flatten() {
+                std::fs::copy(e.path(), dir.join(e.file_name())).unwrap();
+            }
+            let file = dir.join("contoso_computers.json");
+            let mut doc: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            for c in doc["data"].as_array_mut().unwrap() {
+                if c["ObjectIdentifier"] == DC01 {
+                    c["Properties"]["haslaps"] = true.into();
+                    c["Aces"] = serde_json::json!([{
+                        "PrincipalSID": JDOE, "PrincipalType": "User",
+                        "RightName": "ReadLAPSPassword", "IsInherited": false
+                    }]);
+                }
+            }
+            std::fs::write(&file, doc.to_string()).unwrap();
+            dir
+        })
+    }
+
+    /// The slice of [`laps_forest`], and its finding whose path reads
+    /// DC01's LAPS password.
+    fn laps_slice() -> (Slice, String) {
+        let a =
+            crate::analyze::run(&[laps_forest()], &Default::default(), &[], &mut |_| {}).unwrap();
+        let fp = a
+            .findings
+            .iter()
+            .find(|f| {
+                f.path
+                    .as_ref()
+                    .is_some_and(|p| p.steps.iter().any(|s| s.edge == EdgeKind::ReadLapsPassword))
+            })
+            .unwrap_or_else(|| panic!("no ReadLAPSPassword finding: {:#?}", a.findings))
+            .fingerprint
+            .clone();
+        let s = Slice::build(&a.graph, &a.stats.trusts, &a.findings);
+        (
+            serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap(),
+            fp,
+        )
+    }
+
+    /// Every domain of the finding read, contoso.local's schema `schema`.
+    fn laps_reads(s: &Slice, fp: &str, schema: bool) -> HostReads {
+        let domains = s
+            .domains_of(s.finding(fp).unwrap())
+            .into_iter()
+            .map(|g| DomainRead {
+                schema_unread: !schema && g.domain == "contoso.local",
+                ..read(&g.domain)
+            })
+            .collect();
+        reads_of(domains)
+    }
+
+    /// DC01's ReadLAPSPassword grant taken away, LAPS left on it.
+    fn grant_removed(o: &mut serde_json::Value) {
+        if o["ObjectIdentifier"] == DC01 {
+            o["Aces"] = serde_json::json!([]);
+        }
+    }
+
+    /// #22: the grant unchanged and re-read as it was: still open.
+    #[test]
+    fn an_unchanged_laps_grant_is_still_open() {
+        let (s, fp) = laps_slice();
+        let ids = refresh_of(&s, &fp);
+        assert!(ids.iter().any(|i| i == DC01) && ids.iter().any(|i| i == JDOE));
+        let same = reread_from(laps_forest(), &ids, |_| {});
+        let r = s
+            .retest_with(&fp, &same, &laps_reads(&s, &fp, true), NOW)
+            .unwrap();
+        assert_eq!(r.verdict, Verdict::StillOpen, "{r:?}");
+        assert!(
+            r.details.iter().any(|d| d.contains("ReadLAPSPassword")),
+            "{r:?}"
+        );
+    }
+
+    /// #22: read without the forest's schema GUIDs, the re-read has no
+    /// ReadLAPSPassword whatever the ACL says. That is no proof: can't
+    /// tell, and why. Never fixed.
+    #[test]
+    fn a_laps_grant_read_without_the_schema_is_cant_tell() {
+        let (s, fp) = laps_slice();
+        let ids = refresh_of(&s, &fp);
+        let parsed_blind = reread_from(laps_forest(), &ids, grant_removed);
+        let r = s
+            .retest_with(&fp, &parsed_blind, &laps_reads(&s, &fp, false), NOW)
+            .unwrap();
+        assert_eq!(r.verdict, Verdict::CantTell, "{r:?}");
+        assert_eq!(r.details, [schema_unread_words("contoso.local")], "{r:?}");
+        assert_eq!(
+            r.details[0],
+            "contoso.local's schema couldn't be read, so its ReadLAPSPassword, \
+             AddKeyCredentialLink and WriteSPN rights can't be checked."
+        );
+        // The grant read again, schema or not: still open.
+        let same = reread_from(laps_forest(), &ids, |_| {});
+        let r = s
+            .retest_with(&fp, &same, &laps_reads(&s, &fp, false), NOW)
+            .unwrap();
+        assert_eq!(r.verdict, Verdict::StillOpen, "{r:?}");
+    }
+
+    /// Really removed, with the schema read: the grant gone, or LAPS gone
+    /// from the computer (the collector then gives no ReadLAPSPassword).
+    #[test]
+    fn a_removed_laps_grant_or_laps_itself_is_fixed() {
+        let (s, fp) = laps_slice();
+        let ids = refresh_of(&s, &fp);
+        let reads = laps_reads(&s, &fp, true);
+        let gone = reread_from(laps_forest(), &ids, grant_removed);
+        let r = s.retest_with(&fp, &gone, &reads, NOW).unwrap();
+        assert_eq!(r.verdict, Verdict::Fixed, "{r:?}");
+        let no_laps = reread_from(laps_forest(), &ids, |o| {
+            if o["ObjectIdentifier"] == DC01 {
+                o["Properties"]["haslaps"] = false.into();
+                o["Aces"] = serde_json::json!([]);
+            }
+        });
+        let r = s.retest_with(&fp, &no_laps, &reads, NOW).unwrap();
+        assert_eq!(r.verdict, Verdict::Fixed, "{r:?}");
+    }
+
+    /// A finding with no right on a single attribute is told as before
+    /// when the schema wasn't read: nothing is said of it.
+    #[test]
+    fn the_schema_matters_only_to_rights_on_single_attributes() {
+        let s = slice();
+        let f = fp(&s, "PW-002");
+        let ids = refresh_of(&s, &f);
+        let revoked = reread(&ids, |o| {
+            if let Some(aces) = o["Aces"].as_array_mut() {
+                aces.retain(|a| {
+                    a["RightName"] != "GetChangesAll"
+                        || a["PrincipalSID"] != "S-1-5-21-1000-1000-1000-1151"
+                });
+            }
+        });
+        let reads = reads_of(vec![DomainRead {
+            schema_unread: true,
+            ..read("contoso.local")
+        }]);
+        let r = s.retest_with(&f, &revoked, &reads, NOW).unwrap();
+        assert_eq!(r.verdict, Verdict::Fixed, "{r:?}");
+        let r = s
+            .retest_with(&f, &reread(&ids, |_| {}), &reads, NOW)
+            .unwrap();
+        assert_eq!(r.verdict, Verdict::StillOpen, "{r:?}");
+    }
+
     #[test]
     fn domain_lines() {
         let d = DomainRead {
@@ -2162,6 +2395,7 @@ mod tests {
             server: Some("dc01.fabrikam.local".into()),
             reached: false,
             why: Some("connection refused.".into()),
+            schema_unread: false,
         };
         assert_eq!(d.line(), "fabrikam.local: couldn't reach dc01.fabrikam.local");
         assert_eq!(

@@ -14,6 +14,13 @@
 //! hold (#20). Otherwise it may be hidden from this account, and the retest
 //! can't call it gone.
 //!
+//! The filter returns no schema, which the ACL parser needs to tell a right
+//! on one attribute (ReadLAPSPassword: the legacy LAPS attribute's GUID is
+//! the forest's own) from the rest. The few schema entries it looks up are
+//! read on their own ([`SCHEMA_NAMES`]); when they can't be,
+//! [`Refreshed::schema_unread`] says so and the retest takes no such right
+//! as removed (#22).
+//!
 //! With no domain controller named and `locate_dc` set (a retest reads each
 //! domain of a finding from its own), one is found by its full name first,
 //! as for a run's trusted domains, so Kerberos and the LDAPS certificate
@@ -219,8 +226,8 @@ pub(crate) fn run(
             };
             let r = match reader {
                 None => match read_objects(&mut ldap, &options, &domain_nc, ids, &home).await {
-                    Ok((ad, deleted)) => rusthound_ce::make_result(&options, ad)
-                        .map(|_| (Vec::new(), deleted))
+                    Ok(read) => rusthound_ce::make_result(&options, read.ad)
+                        .map(|_| (Vec::new(), read.deleted, read.schema_unread))
                         .map_err(|e| format!("cannot write the collection: {e}")),
                     Err(e) => Err(e),
                 },
@@ -317,7 +324,7 @@ pub(crate) fn run(
         return Err(why.into());
     }
     match result {
-        Ok((server, (reads, deleted))) => {
+        Ok((server, (reads, deleted, schema_unread))) => {
             let files = output::discover_outputs(&req.output_dir, &before);
             output::restrict_permissions(&files);
             if files.is_empty() {
@@ -328,6 +335,7 @@ pub(crate) fn run(
                 server: Some(server),
                 hosts: reads,
                 deleted,
+                schema_unread,
             })
         }
         Err(e) => {
@@ -351,16 +359,27 @@ fn wants(want: &HashMap<&str, &SliceHost>, c: &Computer, sessions: bool) -> bool
 /// Most objects the search didn't return that are looked up on their own.
 const MAX_LOOKUPS: usize = 64;
 
+/// What reading the objects gave.
+pub(crate) struct ObjectsRead {
+    pub ad: rusthound_ce::api::ADResults,
+    /// Of the objects asked for, those the directory says are deleted.
+    pub deleted: Vec<String>,
+    /// Why the forest's schema GUIDs couldn't be read, when they couldn't
+    /// ([`Refreshed::schema_unread`]).
+    pub schema_unread: Option<String>,
+}
+
 /// Reads the filter's objects into memory and parses them as a collection
-/// does; and of `ids` (the objects asked for), those the search didn't
-/// return that the directory says are deleted. A search cut short fails.
+/// does, with the schema GUIDs the parser needs ([`read_schema`]); and of
+/// `ids` (the objects asked for), those the search didn't return that the
+/// directory says are deleted. A search cut short fails.
 async fn read_objects(
     ldap: &mut ldap3::Ldap,
     options: &rusthound_ce::args::Options,
     domain_nc: &str,
     ids: &[String],
     home: &DcHome,
-) -> Result<(rusthound_ce::api::ADResults, Vec<String>), String> {
+) -> Result<ObjectsRead, String> {
     // Progress goes nowhere: a retest shows only its result. A search cut
     // short is an error, never a line in a log nobody reads.
     let (tx, _rx) = mpsc::channel::<Msg>();
@@ -389,16 +408,114 @@ async fn read_objects(
             deleted.push(id.clone());
         }
     }
-    let ad = parse_reread(options, entries)?;
-    Ok((ad, deleted))
+    let schema = read_schema(ldap, &contexts, domain_nc, &tx, &mut timings).await;
+    let (schema, schema_unread) = match schema {
+        Ok(s) => (s, None),
+        Err(why) => (Vec::new(), Some(why)),
+    };
+    let ad = parse_reread(options, schema, entries)?;
+    Ok(ObjectsRead {
+        ad,
+        deleted,
+        schema_unread,
+    })
 }
 
-/// Parses what a re-read returned as a collection does.
+/// The schema entries whose GUIDs RustHound-CE's ACL parser looks up by
+/// name (`guid_map.get("...")` in `enums/acl.rs`), and the object types it
+/// matches inherited ACEs against: the attributes rights are granted on
+/// (the LAPS passwords, key credentials, SPNs, the name) and the classes.
+/// The legacy LAPS attribute gets a GUID of its own in each forest, so the
+/// parser's built-in list can't stand in for it. A full collection reads
+/// the whole schema; a re-read reads just these.
+pub(crate) const SCHEMA_NAMES: &[&str] = &[
+    "ms-Mcs-AdmPwd",
+    "ms-LAPS-Password",
+    "ms-LAPS-EncryptedPassword",
+    "ms-DS-Key-Credential-Link",
+    "Service-Principal-Name",
+    "RDN",
+    // The classes (the parser's object types, lower-cased).
+    "AIACA",
+    "CertTemplate",
+    "Computer",
+    "Container",
+    "Domain",
+    "EnterpriseCA",
+    "Gpo",
+    "Group",
+    "IssuancePolicie",
+    "NtAuthStore",
+    "OU",
+    "RootCA",
+    "User",
+];
+
+/// The filter for [`SCHEMA_NAMES`] in the schema naming context.
+pub(crate) fn schema_filter() -> String {
+    let names: String = SCHEMA_NAMES.iter().map(|n| format!("(name={n})")).collect();
+    format!("(&(|(objectClass=attributeSchema)(objectClass=classSchema))(|{names}))")
+}
+
+/// Reads [`SCHEMA_NAMES`] from the forest's schema, so the parser maps the
+/// rights on single attributes as a full collection does. `Err` says why
+/// they couldn't be read: no schema naming context, the search failed, or
+/// it returned nothing (the computer class is in every schema).
+async fn read_schema(
+    ldap: &mut ldap3::Ldap,
+    contexts: &[String],
+    domain_nc: &str,
+    tx: &mpsc::Sender<Msg>,
+    timings: &mut super::timings::Timings,
+) -> Result<Vec<rusthound_ce::transport::ldap::LdapSearchEntry>, String> {
+    let Some(schema_nc) = contexts
+        .iter()
+        .find(|nc| nc.to_ascii_lowercase().starts_with("cn=schema,"))
+    else {
+        return Err("the domain controller named no schema".into());
+    };
+    let entries = read_in_memory(
+        ldap,
+        &schema_filter(),
+        std::slice::from_ref(schema_nc),
+        domain_nc,
+        tx,
+        timings,
+    )
+    .await
+    .map_err(|e| format!("reading the schema failed: {e}"))?;
+    schema_read(entries)
+}
+
+/// The schema entries read, when they are the schema's: the computer class
+/// among them with its GUID. Otherwise why not.
+pub(crate) fn schema_read(
+    entries: Vec<rusthound_ce::transport::ldap::LdapSearchEntry>,
+) -> Result<Vec<rusthound_ce::transport::ldap::LdapSearchEntry>, String> {
+    let computer = entries.iter().any(|e| {
+        e.attrs
+            .get("name")
+            .and_then(|v| v.first())
+            .is_some_and(|n| n.eq_ignore_ascii_case("Computer"))
+            && e.bin_attrs.contains_key("schemaIDGUID")
+    });
+    if computer {
+        Ok(entries)
+    } else {
+        Err("the schema returned nothing this account can read".into())
+    }
+}
+
+/// Parses what a re-read returned as a collection does: the schema
+/// entries first, as a collection reads them, so the ACL parser maps the
+/// attributes' GUIDs as it does there.
 pub(crate) fn parse_reread(
     options: &rusthound_ce::args::Options,
+    schema: Vec<rusthound_ce::transport::ldap::LdapSearchEntry>,
     entries: Vec<rusthound_ce::transport::ldap::LdapSearchEntry>,
 ) -> Result<rusthound_ce::api::ADResults, String> {
-    let mut ad = rusthound_ce::api::parse_result_type_from_source(options, entries, None)
+    let all: Vec<_> = schema.into_iter().chain(entries).collect();
+    let mut ad = rusthound_ce::api::parse_result_type_from_source(options, all, None)
         .map_err(|e| format!("re-reading the objects failed: {e}"))?;
     checker::check_all(options, &mut ad)
         .map_err(|e| format!("re-reading the objects failed: {e}"))?;
@@ -593,9 +710,13 @@ async fn with_hosts(
     home: &DcHome,
     wanted: &[SliceHost],
     stored: StoredPlan,
-) -> Result<(Vec<HostRead>, Vec<String>), String> {
+) -> Result<(Vec<HostRead>, Vec<String>, Option<String>), String> {
     let (tx, _rx) = mpsc::channel::<Msg>();
-    let (mut ad, deleted) = read_objects(ldap, options, domain_nc, ids, home).await?;
+    let ObjectsRead {
+        mut ad,
+        deleted,
+        schema_unread,
+    } = read_objects(ldap, options, domain_nc, ids, home).await?;
     // Every computer read stays "not contacted" but those asked for.
     hosts::mark_sessions_not_collected(&mut ad.computers, hosts::NOT_CONTACTED);
     let want: HashMap<&str, &SliceHost> = wanted.iter().map(|h| (h.id.as_str(), h)).collect();
@@ -649,7 +770,7 @@ async fn with_hosts(
         super::storedcreds::append_to(&s, std::path::Path::new(&zip))
             .map_err(|e| format!("cannot write the services and tasks read: {e}"))?;
     }
-    Ok((reads, deleted))
+    Ok((reads, deleted, schema_unread))
 }
 
 /// Of the computers `want`ed, those a retest may contact, whichever way
@@ -1689,19 +1810,106 @@ mod laps_tests {
             .any(|(who, right)| who == READER && right == "ReadLAPSPassword")
     }
 
+    /// The schema's computer class, which every schema has.
+    fn computer_class() -> LdapSearchEntry {
+        let mut e = entry(
+            &format!("CN=Computer,CN=Schema,{CONFIG}"),
+            &["top", "classSchema"],
+            &[("name", "Computer"), ("lDAPDisplayName", "computer")],
+            &[],
+            &[1, 2, 3, 8201],
+        );
+        e.bin_attrs.insert(
+            "schemaIDGUID".into(),
+            // bf967a86-0de6-11d0-a285-00aa003049e2
+            vec![vec![
+                0x86, 0x7a, 0x96, 0xbf, 0xe6, 0x0d, 0xd0, 0x11, 0xa2, 0x85, 0x00, 0xaa, 0x00, 0x30,
+                0x49, 0xe2,
+            ]],
+        );
+        e
+    }
+
+    /// What [`read_schema`] gives from this forest's schema.
+    fn schema() -> Vec<LdapSearchEntry> {
+        schema_read(vec![computer_class(), laps_attribute()]).unwrap()
+    }
+
     /// A full collection reads the schema with everything else: the right
     /// is there.
     #[test]
     fn a_full_read_has_read_laps_password() {
-        let ad = parse_reread(&options(), vec![laps_attribute(), ws01(true, true)]).unwrap();
+        let ad = parse_reread(
+            &options(),
+            Vec::new(),
+            vec![laps_attribute(), computer_class(), ws01(true, true)],
+        )
+        .unwrap();
         assert!(reads_laps(&ad), "{:?}", rights(&ad));
     }
 
     /// The targeted search returns the computer alone (its filter is the
-    /// objects' SIDs): the right must still be there.
+    /// objects' SIDs), and the schema's GUIDs are read on their own: the
+    /// right is still there.
     #[test]
     fn a_targeted_reread_keeps_read_laps_password() {
-        let ad = parse_reread(&options(), vec![ws01(true, true)]).unwrap();
+        let ad = parse_reread(&options(), schema(), vec![ws01(true, true)]).unwrap();
         assert!(reads_laps(&ad), "{:?}", rights(&ad));
+    }
+
+    /// Really removed: the grant gone, or LAPS gone from the computer.
+    #[test]
+    fn a_removed_grant_or_laps_is_gone_from_the_reread() {
+        let ad = parse_reread(&options(), schema(), vec![ws01(true, false)]).unwrap();
+        assert!(!reads_laps(&ad), "{:?}", rights(&ad));
+        let ad = parse_reread(&options(), schema(), vec![ws01(false, true)]).unwrap();
+        assert!(!reads_laps(&ad), "{:?}", rights(&ad));
+    }
+
+    /// Nothing read of the schema, or not the schema's: not read.
+    #[test]
+    fn a_schema_without_its_computer_class_is_not_read() {
+        assert!(schema_read(Vec::new()).is_err());
+        assert!(schema_read(vec![laps_attribute()]).is_err());
+        let f = schema_filter();
+        assert!(f.starts_with("(&(|(objectClass=attributeSchema)(objectClass=classSchema))(|"));
+        assert!(f.contains("(name=ms-Mcs-AdmPwd)"), "{f}");
+    }
+
+    /// Guard: every name the pinned RustHound-CE's ACL parser looks up in
+    /// the schema map, and every object type it hands the parser, is read
+    /// by a re-read. **Run again on every RustHound-CE bump.**
+    #[test]
+    fn the_schema_names_cover_what_the_parser_looks_up() {
+        let src =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/rusthound-ce/src");
+        let Ok(acl) = std::fs::read_to_string(src.join("enums/acl.rs")) else {
+            // Not vendored: the guard in attributes.rs says so.
+            return;
+        };
+        let have: Vec<String> = SCHEMA_NAMES.iter().map(|n| n.to_lowercase()).collect();
+        let literal = |rest: &str| -> Option<String> {
+            let start = rest.find('"')? + 1;
+            let end = start + rest[start..].find('"')?;
+            Some(rest[start..end].to_lowercase())
+        };
+        let mut wanted = Vec::new();
+        for (i, _) in acl.match_indices("guid_map.get(\"") {
+            wanted.extend(literal(&acl[i..]));
+        }
+        assert!(wanted.iter().any(|w| w == "ms-mcs-admpwd"), "{wanted:?}");
+        for f in std::fs::read_dir(src.join("objects")).unwrap().flatten() {
+            let text = std::fs::read_to_string(f.path()).unwrap();
+            for (i, _) in text.match_indices("parse_ntsecuritydescriptor(") {
+                let call = &text[i..];
+                let call = &call[..call.find(");").unwrap_or(call.len())];
+                if let Some(t) = literal(call) {
+                    wanted.push(t);
+                }
+            }
+        }
+        assert!(wanted.iter().any(|w| w == "computer"), "{wanted:?}");
+        let missing: Vec<&String> = wanted.iter().filter(|w| !have.contains(w)).collect();
+        assert!(missing.is_empty(), "not in SCHEMA_NAMES: {missing:?}");
     }
 }

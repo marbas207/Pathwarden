@@ -194,6 +194,7 @@ impl DomainRecord {
             server: self.server.clone(),
             reached: self.reached,
             why: None,
+            schema_unread: false,
         }
     }
 }
@@ -1820,11 +1821,18 @@ pub fn targeted(
                 files.extend(r.files);
                 reads.reads.extend(r.hosts);
                 reads.deleted.extend(r.deleted);
+                if let Some(why) = &r.schema_unread {
+                    pathwarden_core::logs::note(&format!(
+                        "The retest read {} without its schema: {why}",
+                        p.domain
+                    ));
+                }
                 reads.domains.push(targeted::DomainRead {
                     domain: p.domain,
                     server: r.server.or(asked),
                     reached: true,
                     why: None,
+                    schema_unread: r.schema_unread.is_some(),
                 });
             }
             Err(e) => reads.domains.push(targeted::DomainRead {
@@ -1832,6 +1840,7 @@ pub fn targeted(
                 server: asked,
                 reached: false,
                 why: Some(read_failure_words(&e, &accounts)),
+                schema_unread: false,
             }),
         }
     }
@@ -2022,6 +2031,7 @@ mod tests {
             server: Some(format!("dc01.{domain}")),
             reached,
             why: None,
+            schema_unread: false,
         };
         let reads = [d("a.local", true), d("b.local", false), d("c.local", false)];
         let details = vec![

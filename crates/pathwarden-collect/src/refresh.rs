@@ -54,6 +54,11 @@ pub struct Refreshed {
     /// search didn't return and that isn't here may be hidden from the
     /// account: the retest doesn't take it as deleted.
     pub deleted: Vec<String>,
+    /// Why the forest's schema GUIDs couldn't be read, when they couldn't.
+    /// The rights granted on single attributes (who may read a LAPS
+    /// password, write key credentials or SPNs) were then parsed without
+    /// them, so the retest can't take their absence as proof.
+    pub schema_unread: Option<String>,
 }
 
 /// Does a targeted re-collection. The built-in collector
@@ -76,6 +81,9 @@ pub struct FixedRefresher {
     pub deleted: Vec<String>,
     /// Domains whose read fails, with the error.
     pub fail: Vec<(String, String)>,
+    /// Domains whose schema it reports as not read
+    /// ([`Refreshed::schema_unread`]).
+    pub schema_unread: Vec<String>,
     pub asked: std::sync::Mutex<Vec<RefreshTarget>>,
     pub requests: std::sync::Mutex<Vec<AskedRequest>>,
 }
@@ -99,6 +107,7 @@ impl FixedRefresher {
             hosts,
             deleted: Vec::new(),
             fail: Vec::new(),
+            schema_unread: Vec::new(),
             asked: Default::default(),
             requests: Default::default(),
         }
@@ -159,6 +168,11 @@ impl Refresher for FixedRefresher {
                 .filter(|d| target.ids.contains(d))
                 .cloned()
                 .collect(),
+            schema_unread: self
+                .schema_unread
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(&req.domain))
+                .then(|| "reading the schema failed: insufficient access".to_string()),
         })
     }
 }
