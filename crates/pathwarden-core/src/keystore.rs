@@ -55,14 +55,51 @@ pub const COLLECT_PASSWORD_ENV: &str = "PATHWARDEN_COLLECT_PASSWORD";
 /// for one by name ([`is_secret_env`]).
 pub const SECRET_ENV: [&str; 4] = [ENV_VAR, NEW_ENV_VAR, EVIDENCE_KEY_ENV, COLLECT_PASSWORD_ENV];
 
-/// Removes the [`SECRET_ENV`] variables from what `cmd` inherits: git, a
-/// collector, a browser, a shell or a plugin never sees them. Every
-/// program Pathwarden starts goes through this.
+/// One domain's collection password for a retest across domains
+/// (`pathwarden retest targeted --domain-user`): this prefix and the
+/// domain, `PATHWARDEN_COLLECT_PASSWORD_ESSOS_LOCAL`. Taken, scrubbed and
+/// refused to plugins as the [`SECRET_ENV`] variables are.
+pub const COLLECT_PASSWORD_PREFIX: &str = "PATHWARDEN_COLLECT_PASSWORD_";
+
+/// Whether `name` is a per-domain collection password variable.
+fn is_domain_password(name: &str) -> bool {
+    name.len() > COLLECT_PASSWORD_PREFIX.len()
+        && name
+            .get(..COLLECT_PASSWORD_PREFIX.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(COLLECT_PASSWORD_PREFIX))
+}
+
+/// The per-domain password variables in this process's environment now.
+fn domain_password_vars() -> Vec<String> {
+    std::env::vars_os()
+        .filter_map(|(k, _)| k.into_string().ok())
+        .filter(|k| is_domain_password(k))
+        .collect()
+}
+
+/// Removes the [`SECRET_ENV`] variables (and the per-domain collection
+/// passwords) from what `cmd` inherits: git, a collector, a browser, a
+/// shell or a plugin never sees them. Every program Pathwarden starts goes
+/// through this.
 pub fn scrub_env(cmd: &mut Command) -> &mut Command {
     for var in SECRET_ENV {
         cmd.env_remove(var);
     }
+    for var in domain_password_vars() {
+        cmd.env_remove(var);
+    }
+    if let Some(taken) = taken_domain_passwords().get() {
+        for (var, _) in taken {
+            cmd.env_remove(var);
+        }
+    }
     cmd
+}
+
+/// The per-domain password variables as [`take_env`] found them.
+fn taken_domain_passwords() -> &'static std::sync::OnceLock<Vec<(String, TakenVar)>> {
+    static TAKEN: std::sync::OnceLock<Vec<(String, TakenVar)>> = std::sync::OnceLock::new();
+    &TAKEN
 }
 
 /// One variable as [`take_env`] found it: unset (or empty), its value, or
@@ -95,12 +132,42 @@ pub fn take_env() {
             v
         })
     });
+    taken_domain_passwords().get_or_init(|| {
+        let mut out = Vec::new();
+        for (k, v) in std::env::vars_os() {
+            let Some(name) = k.to_str().filter(|k| is_domain_password(k)) else {
+                continue;
+            };
+            let value = match v.into_string() {
+                Ok(v) if !v.is_empty() => {
+                    crate::redact::register_secret(&v);
+                    Some(Ok(zeroize::Zeroizing::new(v)))
+                }
+                Ok(_) => None,
+                Err(_) => Some(Err(())),
+            };
+            out.push((name.to_string(), value));
+        }
+        for (name, _) in &out {
+            std::env::remove_var(name);
+        }
+        out
+    });
 }
 
 /// The value of [`SECRET_ENV`] variable `name`: as [`take_env`] kept it,
 /// or from the environment when it wasn't called (tests, a library user).
 /// `None` when unset or empty.
 pub fn secret_env(name: &str) -> Result<Option<zeroize::Zeroizing<String>>> {
+    if is_domain_password(name) {
+        if let Some(all) = taken_domain_passwords().get() {
+            return match all.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
+                None | Some((_, None)) => Ok(None),
+                Some((_, Some(Ok(s)))) => Ok(Some(s.clone())),
+                Some((_, Some(Err(())))) => bail!("{name} is not valid Unicode"),
+            };
+        }
+    }
     if let Some(all) = taken().get() {
         if let Some(i) = SECRET_ENV.iter().position(|n| *n == name) {
             return match &all[i] {
@@ -133,7 +200,7 @@ pub fn new_from_env() -> Result<Option<SecretString>> {
 /// Whether `name` is one of the [`SECRET_ENV`] variables (plugins may not
 /// ask for them).
 pub fn is_secret_env(name: &str) -> bool {
-    SECRET_ENV.iter().any(|v| name.eq_ignore_ascii_case(v))
+    SECRET_ENV.iter().any(|v| name.eq_ignore_ascii_case(v)) || is_domain_password(name)
 }
 
 #[cfg(debug_assertions)]
@@ -1276,6 +1343,18 @@ mod tests {
         assert!(is_secret_env("pathwarden_evidence_key"));
         assert!(is_secret_env("PATHWARDEN_COLLECT_PASSWORD"));
         assert!(!is_secret_env("JIRA_TOKEN"));
+        // Nor one domain's collection password (`retest targeted
+        // --domain-user`), which a program started here never inherits.
+        assert!(is_secret_env("PATHWARDEN_COLLECT_PASSWORD_ESSOS_LOCAL"));
+        assert!(is_secret_env("pathwarden_collect_password_essos_local"));
+        assert!(!is_secret_env("PATHWARDEN_COLLECT_PASSWORDS"));
+        std::env::set_var("PATHWARDEN_COLLECT_PASSWORD_SCRUB_TEST", "x");
+        let mut cmd = crate::spawn::quiet("x");
+        scrub_env(&mut cmd);
+        assert!(cmd
+            .get_envs()
+            .any(|(k, v)| k == "PATHWARDEN_COLLECT_PASSWORD_SCRUB_TEST" && v.is_none()));
+        std::env::remove_var("PATHWARDEN_COLLECT_PASSWORD_SCRUB_TEST");
     }
 
     /// Without the account's data folder in the environment, the record

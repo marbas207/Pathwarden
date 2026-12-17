@@ -2513,6 +2513,7 @@ mod tests {
                 kerberos_only: None,
                 smb_signing: None,
                 domains: Vec::new(),
+                trusted_servers: Default::default(),
             });
             ws.update_summary(&s).unwrap();
         };

@@ -1552,6 +1552,7 @@ fn a_loaded_run_is_shown_not_trusted() {
             kerberos_only: None,
             smb_signing: None,
             domains: Vec::new(),
+            trusted_servers: Default::default(),
         });
     })]);
     // A report whose script isn't one Pathwarden wrote.

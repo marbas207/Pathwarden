@@ -2480,6 +2480,7 @@ mod tests {
                 reason: Some("The collection failed.".into()),
                 detail: Some(r"cannot create C:\Users\Ann Smith\out\fabrikam.com: denied".into()),
             }],
+            trusted_servers: Default::default(),
         });
         let r = redact_summary(&s);
         let d = &r.collection.unwrap().domains[0];

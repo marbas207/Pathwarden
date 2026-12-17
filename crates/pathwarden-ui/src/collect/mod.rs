@@ -887,6 +887,7 @@ pub fn collection_info(req: &CollectRequest) -> CollectionInfo {
             _ => Some(false),
         },
         domains: Vec::new(),
+        trusted_servers: req.servers.iter().cloned().collect(),
     }
 }
 

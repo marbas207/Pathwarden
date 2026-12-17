@@ -243,6 +243,7 @@ mod tests {
             read_started: None,
             plain_allowed: false,
             plain_fallback: false,
+            trusted_servers: Default::default(),
         });
         r
     }

@@ -66,14 +66,30 @@ pub trait Refresher: Sync {
 /// A [`Refresher`] for tests: it contacts nothing, copies the collector
 /// files of `source` into the request's output folder as the re-read, and
 /// reports `hosts` as what was read of the computers asked for. Each
-/// target it was given is kept in `asked`.
+/// target it was given is kept in `asked`, and where each request went in
+/// `requests`.
 #[doc(hidden)]
 pub struct FixedRefresher {
     pub source: PathBuf,
     pub hosts: Vec<HostRead>,
-    /// Reported as [`Refreshed::deleted`].
+    /// Reported as [`Refreshed::deleted`] (those asked for).
     pub deleted: Vec<String>,
+    /// Domains whose read fails, with the error.
+    pub fail: Vec<(String, String)>,
     pub asked: std::sync::Mutex<Vec<RefreshTarget>>,
+    pub requests: std::sync::Mutex<Vec<AskedRequest>>,
+}
+
+/// Where one request of a [`FixedRefresher`] went, and as whom.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskedRequest {
+    pub domain: String,
+    pub server: Option<String>,
+    /// The user of a password sign-in; `None` as the current account.
+    pub user: Option<String>,
+    /// No domain controller named: one is found by its full name.
+    pub locate_dc: bool,
 }
 
 impl FixedRefresher {
@@ -82,7 +98,9 @@ impl FixedRefresher {
             source: source.into(),
             hosts,
             deleted: Vec::new(),
+            fail: Vec::new(),
             asked: Default::default(),
+            requests: Default::default(),
         }
     }
 }
@@ -93,6 +111,25 @@ impl Refresher for FixedRefresher {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(target.clone());
+        self.requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(AskedRequest {
+                domain: req.domain.clone(),
+                server: req.server.clone(),
+                user: match &req.auth {
+                    crate::Auth::Password { user, .. } => Some(user.clone()),
+                    _ => None,
+                },
+                locate_dc: req.locate_dc,
+            });
+        if let Some((_, why)) = self
+            .fail
+            .iter()
+            .find(|(d, _)| d.eq_ignore_ascii_case(&req.domain))
+        {
+            anyhow::bail!("{why}");
+        }
         std::fs::create_dir_all(&req.output_dir)?;
         let mut files = Vec::new();
         for e in std::fs::read_dir(&self.source)?.flatten() {
@@ -104,14 +141,24 @@ impl Refresher for FixedRefresher {
             target.hosts.iter().map(|h| h.id.as_str()).collect();
         Ok(Refreshed {
             files,
-            server: Some("dc01.test".into()),
+            // The one named, else as if DNS found one.
+            server: Some(
+                req.server
+                    .clone()
+                    .unwrap_or_else(|| format!("dc01.{}", req.domain)),
+            ),
             hosts: self
                 .hosts
                 .iter()
                 .filter(|h| asked.contains(h.id.as_str()))
                 .cloned()
                 .collect(),
-            deleted: self.deleted.clone(),
+            deleted: self
+                .deleted
+                .iter()
+                .filter(|d| target.ids.contains(d))
+                .cloned()
+                .collect(),
         })
     }
 }
@@ -428,6 +475,52 @@ mod tests {
         req.auth = crate::Auth::KerberosCache { ccache: None };
         let err = refresh_objects(&req, &target).unwrap_err().to_string();
         assert!(err.contains("needs a user and password"), "{err}");
+    }
+
+    /// The fake collector says where each request went, and fails the
+    /// domains it is told to.
+    #[test]
+    fn the_fake_records_each_domains_request() {
+        let dir = std::env::temp_dir().join(format!("pw-fixed-refresher-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src").join("x.json"), "{}").unwrap();
+        let mut fake = FixedRefresher::new(dir.join("src"), Vec::new());
+        fake.fail = vec![("essos.local".into(), "connection refused".into())];
+        let mut a = CollectRequest::new("sevenkingdoms.local", dir.join("a"));
+        a.server = Some("kingslanding.sevenkingdoms.local".into());
+        let mut b = CollectRequest::new("essos.local", dir.join("b"));
+        b.locate_dc = true;
+        let target = RefreshTarget {
+            ids: vec!["S-1-5-21-1-2-3-500".into()],
+            ..RefreshTarget::default()
+        };
+        let r = fake.refresh(&a, &target).unwrap();
+        assert_eq!(
+            r.server.as_deref(),
+            Some("kingslanding.sevenkingdoms.local")
+        );
+        let err = fake.refresh(&b, &target).unwrap_err();
+        assert_eq!(err.to_string(), "connection refused");
+        let asked = fake.requests.lock().unwrap();
+        assert_eq!(
+            *asked,
+            [
+                AskedRequest {
+                    domain: "sevenkingdoms.local".into(),
+                    server: Some("kingslanding.sevenkingdoms.local".into()),
+                    user: None,
+                    locate_dc: false,
+                },
+                AskedRequest {
+                    domain: "essos.local".into(),
+                    server: None,
+                    user: None,
+                    locate_dc: true,
+                }
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

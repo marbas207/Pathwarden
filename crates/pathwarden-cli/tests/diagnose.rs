@@ -108,6 +108,7 @@ fn save_with(
             kerberos_only: None,
             smb_signing: None,
             domains: Vec::new(),
+            trusted_servers: Default::default(),
         }),
         timings,
         force: true,

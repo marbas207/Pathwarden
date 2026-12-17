@@ -329,6 +329,7 @@ fn rows_say_what_needs_a_look() {
         kerberos_only: None,
         smb_signing: None,
         domains: Vec::new(),
+        trusted_servers: Default::default(),
     };
     r.collection = Some(quick.clone());
     let all = rows(&r, Some(false), &applies);
@@ -576,6 +577,7 @@ fn collected(domains: Vec<crate::workspace::DomainOutcome>) -> crate::workspace:
         kerberos_only: Some(true),
         smb_signing: Some(true),
         domains,
+        trusted_servers: Default::default(),
     });
     r
 }
@@ -778,6 +780,7 @@ fn how_computers_were_signed_in_to() {
         kerberos_only: Some(true),
         smb_signing: Some(true),
         domains: Vec::new(),
+        trusted_servers: Default::default(),
     };
     r.collection = Some(full.clone());
     let all = rows(&r, Some(false), &applies);

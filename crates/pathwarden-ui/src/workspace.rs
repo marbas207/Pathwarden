@@ -895,6 +895,11 @@ pub struct CollectionInfo {
     /// was asked.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plain_fallback: bool,
+    /// The trusted domains' domain controllers the run was told to use
+    /// (`--server DOMAIN=HOST`): domain to host, lower case. A retest of
+    /// a finding in one of them starts from it.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub trusted_servers: std::collections::BTreeMap<String, String>,
 }
 
 /// How collecting one domain of a run went.

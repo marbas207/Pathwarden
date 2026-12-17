@@ -119,6 +119,7 @@ fn save_run(ws: &Workspace, input: &Path, t: Option<CollectionTimings>) -> Strin
             kerberos_only: None,
             smb_signing: None,
             domains: Vec::new(),
+            trusted_servers: Default::default(),
         }),
         timings: t,
         force: true,

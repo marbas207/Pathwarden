@@ -66,6 +66,7 @@ fn the_connection_is_said_as_it_was() {
         kerberos_only: Some(true),
         smb_signing: Some(true),
         domains: Vec::new(),
+        trusted_servers: Default::default(),
     };
     assert!(collected_words(&c).0.contains("over LDAPS,"));
     // A domain controller fell back: said, and LDAPS stays as asked.

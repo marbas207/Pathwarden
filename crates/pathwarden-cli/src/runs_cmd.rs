@@ -918,6 +918,7 @@ mod tests {
             kerberos_only: Some(true),
             smb_signing: Some(true),
             domains,
+            trusted_servers: Default::default(),
         });
         r.not_collected = Some(not_collected.into_iter().map(str::to_string).collect());
         r

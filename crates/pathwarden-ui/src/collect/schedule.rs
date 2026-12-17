@@ -525,6 +525,7 @@ impl Target {
             kerberos_only: None,
             smb_signing: None,
             domains: Vec::new(),
+            trusted_servers: Default::default(),
         };
         let (target, more) = Self::resolve_from(
             p,
@@ -1429,6 +1430,7 @@ mod tests {
             kerberos_only: None,
             smb_signing: None,
             domains: Vec::new(),
+            trusted_servers: Default::default(),
         }
     }
 

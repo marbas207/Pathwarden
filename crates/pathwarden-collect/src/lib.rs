@@ -57,8 +57,8 @@ pub use domains::{
 pub use output::{discover_outputs, summarize_outputs, Snapshot};
 pub use progress::{Status, Step, Tracker};
 pub use refresh::{
-    host_reader, ldap_filter, refresh_objects, BuiltinRefresher, FixedRefresher, HostRead,
-    HostReader, RefreshTarget, Refreshed, Refresher, SliceHost, MAX_HOSTS,
+    host_reader, ldap_filter, refresh_objects, AskedRequest, BuiltinRefresher, FixedRefresher,
+    HostRead, HostReader, RefreshTarget, Refreshed, Refresher, SliceHost, MAX_HOSTS,
 };
 pub use secret::{Secret, PASSWORD_ENV};
 
