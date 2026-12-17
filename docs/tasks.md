@@ -110,7 +110,8 @@ pathwarden guide PW-006
 
 1. On a run page, open **Findings**.
 2. Click **Retest** on the finding's row.
-3. Check the **Domain** and choose **Sign in as**.
+3. Choose **Sign in as**. For a finding in another domain or forest,
+   **Change** shows each domain's domain controller and **Other account**.
 4. Click **Retest now**. The verdict is **Fixed ✓**, **Still open** or
    **Can't tell**.
 

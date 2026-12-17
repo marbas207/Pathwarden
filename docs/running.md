@@ -129,7 +129,7 @@ only. Then:
 | **0** | Done. Nothing at or above `--fail-on`, and every retested finding is fixed. |
 | **1** | A finding at or above `--fail-on` is open, or a retested finding is still open. |
 | **2** | An error, or a run recorded here but not pushed. |
-| **3** | Can't tell: some findings' domains weren't collected. |
+| **3** | Can't tell: some findings' domains weren't collected, or a targeted retest couldn't read a domain the finding needs. |
 
 ## Retest after a fix
 
@@ -150,6 +150,43 @@ path, with the built-in collector, as the current Windows account. With
 `--user`, it needs `--ldaps` and the password in
 `PATHWARDEN_COLLECT_PASSWORD`. For an auditor's record, use
 [evidence packs](evidence.md).
+
+### Findings in another domain or forest
+
+A finding's objects can be in several domains: a trusted domain, or a
+forest across a forest trust. `retest targeted` reads each domain from its
+own domain controller, because a domain controller of one domain answers
+"no such object" for everything it doesn't hold. It doesn't count that as
+a deletion.
+
+```powershell
+pathwarden retest targeted --finding PW-007-1a2b3c4d5e6f7a8b --env Lab `
+  --server fabrikam.local=dc01.fabrikam.local --user 'CONTOSO\pathwarden-reader' --ldaps
+pathwarden retest targeted --finding PW-003-ae2442d746bf4fb7 --env Lab --user svc --ldaps `
+  --domain-user 'fabrikam.local=FABRIKAM\svc-pathwarden'
+```
+
+- **Domain controllers.** `--server DOMAIN=HOST` names one domain's, as for
+  `collect`. Without it, Pathwarden uses the one a retest last read that
+  domain from (or the one the collection named), else it finds one in DNS
+  by its full name. A plain `--server HOST` is for a finding in one domain.
+- **Accounts.** `--user` signs in to every domain, through the trust where
+  needed. A name without a domain (`svc`) is the run's own domain's.
+  `--domain-user DOMAIN=USER` gives another account for one domain; its
+  password comes from `PATHWARDEN_COLLECT_PASSWORD_<DOMAIN>` (upper case,
+  dots and dashes as underscores, for example
+  `PATHWARDEN_COLLECT_PASSWORD_FABRIKAM_LOCAL`), else a prompt.
+- **One domain.** `--domain` reads only that one of the finding's domains.
+  A finding that needs the others then can't be fixed by this retest.
+- **The verdict.** The finding is **Fixed** only when every domain it needs
+  was read. A domain that couldn't be reached makes it **Can't tell**
+  (exit 3) and the result names it, for example "Couldn't reach fabrikam.local
+  (dc01.fabrikam.local: connection refused)." When no domain could be
+  read, nothing is recorded.
+
+Pathwarden remembers the domain controller each domain was read from, per
+environment, in `retest-servers.json`. It never stores a user name or a
+password.
 
 ## See what changed
 

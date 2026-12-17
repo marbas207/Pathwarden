@@ -185,6 +185,21 @@ The row shows **Fixed ✓**, **Still open** or **Can't tell**. A retest
 re-reads only the finding's objects and the computers on its path, so it
 can't find a new path around them. The next collection checks everything.
 
+The dialog says which domains the finding's objects are in, for example
+"From contoso.local and fabrikam.local (forest trust), each through its
+own domain controller." Each domain is read from its own domain
+controller. **Change** shows a row per domain: its domain controller (empty
+finds one through DNS) and **Other account**, for an account that only
+that domain accepts. The account under **Sign in as** is used for every
+other domain, through the trust.
+
+A finding is **Fixed** only when every domain it needs was read. The
+result has a line per domain, such as "fabrikam.local: couldn't reach
+dc01.fabrikam.local", and a domain that couldn't be read makes it **Can't
+tell**. The domain controllers that answered are filled in next time.
+Passwords are never kept. The command line does the same
+([running.md](running.md#findings-in-another-domain-or-forest)).
+
 ## Automate
 
 **Schedule** writes the files for a nightly run on a server; an
