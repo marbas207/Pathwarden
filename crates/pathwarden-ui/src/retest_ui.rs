@@ -185,6 +185,9 @@ pub struct DomainRecord {
     pub server: Option<String>,
     #[serde(default)]
     pub reached: bool,
+    /// Read, but not its forest's schema.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub schema_unread: bool,
 }
 
 impl DomainRecord {
@@ -194,7 +197,7 @@ impl DomainRecord {
             server: self.server.clone(),
             reached: self.reached,
             why: None,
-            schema_unread: false,
+            schema_unread: self.schema_unread,
         }
     }
 }
@@ -1851,6 +1854,7 @@ pub fn targeted(
             domain: d.domain.clone(),
             server: d.server.clone(),
             reached: d.reached,
+            schema_unread: d.schema_unread,
         })
         .collect();
     if !domain_reads.iter().any(|d| d.reached) {

@@ -1464,6 +1464,13 @@ async fn a_laps_grant_read_without_the_schema_is_never_fixed() {
             "contoso.local"
         )]
     );
+    assert!(
+        pathwarden_ui::retest_ui::domain_lines(&rec)
+            .iter()
+            .any(|l| l == "contoso.local: read, without its schema"),
+        "{:?}",
+        pathwarden_ui::retest_ui::domain_lines(&rec)
+    );
 
     let fake = FixedRefresher::new(&removed, vec![]);
     let rec = targeted(ws, &dir, form(&fp, true), &fake).unwrap();

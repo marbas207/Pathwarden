@@ -374,7 +374,9 @@ impl DomainRead {
     /// One short line per domain for a result: "fabrikam.local: couldn't reach
     /// dc01.fabrikam.local" or "contoso.local: read".
     pub fn line(&self) -> String {
-        if self.reached {
+        if self.reached && self.schema_unread {
+            format!("{}: read, without its schema", self.domain)
+        } else if self.reached {
             format!("{}: read", self.domain)
         } else if let Some(s) = &self.server {
             format!("{}: couldn't reach {s}", self.domain)
@@ -1154,14 +1156,22 @@ impl Slice {
             .filter(|d| d.reached && d.schema_unread)
             .map(|d| d.domain.as_str())
             .collect();
+        // An object whose domain isn't known was read with some domain's
+        // (the one with the most of the finding's objects): when any domain
+        // read went without its schema, it may have been that one.
+        let no_schema_of = |id: &str| -> Option<String> {
+            match known.get(id) {
+                Some(d) => no_schema
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(d))
+                    .then(|| d.clone()),
+                None => no_schema.first().map(|n| n.to_ascii_lowercase()),
+            }
+        };
         merge.keep_attr = sf
             .refresh
             .iter()
-            .filter(|id| {
-                known
-                    .get(id.as_str())
-                    .is_some_and(|d| no_schema.iter().any(|n| n.eq_ignore_ascii_case(d)))
-            })
+            .filter(|id| no_schema_of(id).is_some())
             .cloned()
             .collect();
         // The domains of the slice's rights that were kept: those said.
@@ -1169,9 +1179,9 @@ impl Slice {
         for SliceEdge(_, b, kind, _) in &self.edges {
             let to = &self.nodes[*b as usize].id;
             if attribute_bound(*kind) && merge.keep_attr.contains(to) {
-                if let Some(d) = known.get(to.as_str()) {
-                    if !kept_attr.contains(d) {
-                        kept_attr.push(d.clone());
+                if let Some(d) = no_schema_of(to) {
+                    if !kept_attr.contains(&d) {
+                        kept_attr.push(d);
                     }
                 }
             }
@@ -2341,6 +2351,34 @@ mod tests {
         assert_eq!(r.verdict, Verdict::StillOpen, "{r:?}");
     }
 
+    /// A LAPS computer whose domain the slice doesn't know (no domain, no
+    /// domain SID the slice has a domain for) is read with a domain whose
+    /// schema wasn't read: its right is kept, never taken as removed.
+    #[test]
+    fn a_laps_computer_of_no_known_domain_read_without_the_schema_is_cant_tell() {
+        let (mut s, fp) = laps_slice();
+        for n in s.nodes.iter_mut().filter(|n| n.id == DC01) {
+            n.domain = None;
+            n.domain_sid = Some("S-1-5-21-9-9-9".into());
+        }
+        assert_eq!(s.domain_of(DC01), None);
+        let ids = refresh_of(&s, &fp);
+        let parsed_blind = reread_from(laps_forest(), &ids, grant_removed);
+        let r = s
+            .retest_with(&fp, &parsed_blind, &laps_reads(&s, &fp, false), NOW)
+            .unwrap();
+        assert_eq!(r.verdict, Verdict::CantTell, "{r:?}");
+        assert!(
+            r.details.contains(&schema_unread_words("contoso.local")),
+            "{r:?}"
+        );
+        // The schema read: fixed.
+        let r = s
+            .retest_with(&fp, &parsed_blind, &laps_reads(&s, &fp, true), NOW)
+            .unwrap();
+        assert_eq!(r.verdict, Verdict::Fixed, "{r:?}");
+    }
+
     /// Really removed, with the schema read: the grant gone, or LAPS gone
     /// from the computer (the collector then gives no ReadLAPSPassword).
     #[test]
@@ -2405,6 +2443,14 @@ mod tests {
         assert_eq!(
             read("contoso.local").line(),
             "contoso.local: read"
+        );
+        assert_eq!(
+            DomainRead {
+                schema_unread: true,
+                ..read("fabrikam.local")
+            }
+            .line(),
+            "fabrikam.local: read, without its schema"
         );
         assert_eq!(dn_domain("CN=X,OU=Y,DC=Fabrikam,DC=local"), "fabrikam.local");
         let sentence = DomainRead {

@@ -1909,6 +1909,9 @@ mod laps_tests {
             }
         }
         assert!(wanted.iter().any(|w| w == "computer"), "{wanted:?}");
+        // "OU", "Gpo" and "IssuancePolicie" (and the AD CS types) are the
+        // parser's own names, never a schema class's: they match nothing
+        // and come back with nothing, as in a full collection. Harmless.
         let missing: Vec<&String> = wanted.iter().filter(|w| !have.contains(w)).collect();
         assert!(missing.is_empty(), "not in SCHEMA_NAMES: {missing:?}");
     }
