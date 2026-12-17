@@ -134,6 +134,7 @@ fn ui_analyze(jobs: &Arc<Jobs>, ws: &Workspace, input: PathBuf) -> String {
         collection: None,
         timings: None,
         force: true,
+        kept_latest: None,
     };
     assert!(jobs.try_begin(&spec));
     jobs::spawn(jobs.clone(), ws.clone(), spec, false, true);
@@ -908,6 +909,7 @@ fn app_save<P: pathwarden_core::record::RecordProgress>(
             recorded_by: pathwarden_core::record::by::UI,
             finished_at: None,
             inputs: &[],
+            kept_latest: None,
         },
         p,
     )

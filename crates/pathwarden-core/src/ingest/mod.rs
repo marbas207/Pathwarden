@@ -219,6 +219,11 @@ pub fn distinct_trusts(trusts: &[TrustInfo]) -> Vec<(&TrustInfo, Option<&TrustIn
 
 #[derive(Debug, Default, Serialize)]
 pub struct IngestStats {
+    /// The configured Tier Zero entries that are patterns in this data
+    /// ([`crate::tierzero::acts_as_pattern`]), upper case: a targeted
+    /// retest matches re-read objects against every one of them.
+    #[serde(skip)]
+    pub tier_zero_patterns: Vec<String>,
     pub files: Vec<String>,
     pub skipped_files: Vec<String>,
     /// Objects not ingested because they were too large to load safely

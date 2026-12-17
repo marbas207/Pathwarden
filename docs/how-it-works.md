@@ -21,7 +21,9 @@ krbtgt, the AD CS trust anchors and their computers, GPOs linked to Tier
 Zero, management planes the directory shows (Entra Connect, SCOM, SCCM and
 WSUS servers that manage domain controllers; PW-025 asks you to confirm
 each), Entra Tier Zero roles with AzureHound data, and anything you add
-with `tier_zero = [...]`.
+with `tier_zero = [...]`: an object of any kind by its ID or name, or
+every user, computer and group whose name or distinguished name matches a
+pattern such as `T0-*`.
 
 Members of Tier Zero groups are Tier Zero too, except Domain Users, Domain
 Computers, Authenticated Users and Everyone. One of those in an admin group

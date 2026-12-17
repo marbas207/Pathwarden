@@ -237,6 +237,69 @@ pub fn search(g: &AdGraph, query: &str, kinds: &[NodeKind], limit: usize) -> Vec
     hits.into_iter().map(|(_, _, ix)| ix).collect()
 }
 
+/// Whether a Tier Zero entry is a name pattern: it holds `*` or `?`. Every
+/// other entry is an object ID, a name or a SID, matched exactly.
+pub fn is_pattern(entry: &str) -> bool {
+    entry.contains(['*', '?'])
+}
+
+/// Whether `text` matches the glob `pattern`, ignoring case: `*` stands
+/// for any run of characters (none too), `?` for exactly one, and every
+/// other character for itself (`.`, `[` and `\` included). The whole text
+/// must match.
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.trim().chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let same = |a: char, b: char| {
+        a == b
+            || a.eq_ignore_ascii_case(&b)
+            || (!a.is_ascii() || !b.is_ascii()) && a.to_lowercase().eq(b.to_lowercase())
+    };
+    // The classic two-pointer walk: back to the last `*` on a mismatch,
+    // letting it take one more character. Linear in practice, never
+    // exponential.
+    let (mut pi, mut ti) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] != '*' && same(p[pi], t[ti])) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some((pi, ti));
+            pi += 1;
+        } else if let Some((sp, st)) = star {
+            pi = sp + 1;
+            ti = st + 1;
+            star = Some((sp, st + 1));
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|&c| c == '*')
+}
+
+/// The kinds a Tier Zero pattern matches: the ones the Settings page's
+/// Tier Zero search offers. Certificate templates, containers, OUs, GPOs,
+/// domains and the rest are made Tier Zero only by an exact entry.
+pub const PATTERN_KINDS: &[NodeKind] = &[NodeKind::User, NodeKind::Computer, NodeKind::Group];
+
+/// Whether a pattern can match node `n`: a collected user, computer or
+/// group ([`PATTERN_KINDS`]), never a placeholder.
+pub fn pattern_kind(n: &Node) -> bool {
+    !n.placeholder && PATTERN_KINDS.contains(&n.kind)
+}
+
+/// Whether the pattern matches node `n`: a collected user, computer or
+/// group ([`pattern_kind`]) whose name or distinguished name matches it.
+pub fn pattern_matches(pattern: &str, n: &Node) -> bool {
+    pattern_kind(n)
+        && (glob_match(pattern, &n.name)
+            || n.props
+                .distinguishedname
+                .as_deref()
+                .is_some_and(|dn| glob_match(pattern, dn)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,5 +450,71 @@ mod tests {
         assert!(!groups.is_empty());
         assert!(groups.iter().all(|&ix| g.node(ix).kind == NodeKind::Group));
         assert!(search(&g, "   ", &[], 20).is_empty());
+    }
+
+    #[test]
+    fn globs_match_whole_names_ignoring_case() {
+        assert!(glob_match("T0-*", "T0-SQL01.CONTOSO.LOCAL"));
+        assert!(glob_match("t0-*", "T0-SQL01.CONTOSO.LOCAL"));
+        assert!(glob_match("*admin*", "DOMAIN ADMINS@CONTOSO.LOCAL"));
+        assert!(glob_match("*", ""));
+        assert!(glob_match("*", "ANYTHING"));
+        assert!(glob_match("SRV-??", "srv-01"));
+        assert!(!glob_match("SRV-??", "SRV-1"));
+        assert!(!glob_match("SRV-??", "SRV-001"));
+        // Anchored at both ends.
+        assert!(!glob_match("T0-*", "XT0-SQL"));
+        assert!(!glob_match("*SQL", "T0-SQL01"));
+        assert!(glob_match("*SQL*", "T0-SQL01"));
+        // No regex: dots, brackets, backslashes and pluses are themselves.
+        assert!(!glob_match("A.C", "ABC"));
+        assert!(glob_match("A.C", "a.c"));
+        assert!(glob_match("[T0]*", "[T0] BACKUP"));
+        assert!(!glob_match("[T0]*", "T BACKUP"));
+        assert!(glob_match(r"NORTH\*", r"NORTH\ARYA"));
+        assert!(!glob_match("A+", "AA"));
+        // Many stars never blow up.
+        assert!(!glob_match("*A*A*A*A*A*A*A*A*A*A*B", &"A".repeat(5000)));
+        // Not ASCII.
+        assert!(glob_match("ÉQUIPE-*", "équipe-paris"));
+        assert!(is_pattern("T0-*") && is_pattern("SRV-?") && !is_pattern("JDOE@CONTOSO.LOCAL"));
+    }
+
+    #[test]
+    fn patterns_match_names_or_distinguished_names() {
+        let g = forest();
+        let by_name = g
+            .nodes()
+            .filter(|(_, n)| pattern_matches("JDOE@*", n))
+            .count();
+        assert_eq!(by_name, 1);
+        // Only users, computers and groups: never the OU itself.
+        assert!(!g
+            .nodes()
+            .any(|(_, n)| pattern_matches("ou=workstations,*", n)));
+        assert!(!g.nodes().any(|(_, n)| pattern_matches("CONTOSO.LOCAL", n)));
+        // Through the distinguished name only (names end in @DOMAIN).
+        let mut u = Node::placeholder("S-1-5-21-9-9-9-1235".into(), NodeKind::User);
+        u.placeholder = false;
+        u.name = "ARYA@NORTH.LOCAL".into();
+        u.props.distinguishedname = Some("CN=ARYA,OU=T0,DC=NORTH,DC=LOCAL".into());
+        assert!(pattern_matches("*,OU=T0,*", &u));
+        // The same name on another kind: not matched.
+        for kind in [
+            NodeKind::CertTemplate,
+            NodeKind::Container,
+            NodeKind::Ou,
+            NodeKind::Gpo,
+        ] {
+            u.kind = kind;
+            assert!(!pattern_matches("*,OU=T0,*", &u), "{kind:?}");
+            assert!(!pattern_matches("ARYA@*", &u), "{kind:?}");
+        }
+        // Never a placeholder.
+        let mut p = Node::placeholder("S-1-5-21-9-9-9-1234".into(), NodeKind::User);
+        p.name = "T0-GHOST".into();
+        assert!(!pattern_matches("T0-*", &p));
+        p.placeholder = false;
+        assert!(pattern_matches("T0-*", &p));
     }
 }

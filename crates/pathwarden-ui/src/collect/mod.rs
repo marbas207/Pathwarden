@@ -2036,6 +2036,7 @@ impl CollectJob {
             timings: outcome.timings.clone(),
             // A collection just made: never "already analyzed".
             force: true,
+            kept_latest: None,
         };
         self.log_memory("before analysis");
         let analyzed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

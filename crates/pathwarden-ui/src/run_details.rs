@@ -1267,7 +1267,7 @@ pub fn panel_html(
             r##"<svg class="ic" aria-hidden="true"><use href="#i-trash"/></svg>"##,
         ),
     };
-    let add = add_frame_html(r);
+    let add = format!("{}{}", reanalyze_frame_html(r), add_frame_html(r));
     format!(
         r##"<section id="details" class="panel" role="tabpanel" aria-labelledby="tab-details" tabindex="-1" data-pw-nonce="{nonce}"><h2 class="panel-title">{TAB}</h2><div class="rd">{rows}{add}<div class="rd-remove"><h3>Remove this run</h3><div class="rd-row"><button type="button" class="{class}" data-pw-run="remove">{icon}<span>{label}</span></button>{why}</div></div></div></section>"##
     )
@@ -1297,6 +1297,53 @@ fn add_frame_html(r: &RunSummary) -> String {
         r#"<div class="rd-add"><h3>{}</h3><div class="rd-row">{button}<span class="why">{}</span></div></div>"#,
         add_data::TITLE,
         esc(kept.line())
+    )
+}
+
+/// "Analyze again" in the tab: "Re-analyze with current settings" on the
+/// run's kept data (`data-pw-run="reanalyze"`, which the run page starts),
+/// or, greyed out, why it can't. Not there for a run without data here
+/// to speak of (an upload from before the latest run's data was kept, a
+/// folder analyzed where it was) or the demo.
+fn reanalyze_frame_html(r: &RunSummary) -> String {
+    use crate::add_data::{self, Kept};
+    let Some(kept) = add_data::kept_collection(r) else {
+        return String::new();
+    };
+    let disabled = if matches!(kept, Kept::Here(_)) {
+        r#" data-pw-run="reanalyze""#
+    } else {
+        " disabled"
+    };
+    format!(
+        r#"<div class="rd-add"><h3>{}</h3><div class="rd-row"><button type="button" class="rd-btn"{disabled}><span>{}</span></button><span class="why">{}</span></div></div>"#,
+        add_data::REANALYZE_TITLE,
+        add_data::REANALYZE_BUTTON,
+        esc(kept.reanalyze_line())
+    )
+}
+
+/// [`reanalyze_frame_html`] in the run page's own Run details.
+fn reanalyze_app_html(r: &RunSummary) -> String {
+    use crate::add_data::{self, Kept};
+    let Some(kept) = add_data::kept_collection(r) else {
+        return String::new();
+    };
+    let action = match kept {
+        Kept::Here(_) => format!(
+            r#"<button type="button" class="btn" data-reanalyze-run="{}">{}</button>"#,
+            esc(&r.id),
+            add_data::REANALYZE_BUTTON
+        ),
+        _ => format!(
+            r#"<button type="button" class="btn" disabled>{}</button>"#,
+            add_data::REANALYZE_BUTTON
+        ),
+    };
+    format!(
+        r#"<div class="rd-remove-app rd-add-app" role="group" aria-labelledby="rd-again-h"><h3 class="rd-h" id="rd-again-h">{}</h3><div class="rd-row-app">{action}<span class="muted small rd-again-why">{}</span></div></div>"#,
+        add_data::REANALYZE_TITLE,
+        esc(kept.reanalyze_line())
     )
 }
 
@@ -1409,7 +1456,7 @@ pub fn below_html(
         Remove::Hide => ("btn", String::new()),
         _ => ("btn danger", icon("i-trash")),
     };
-    let add = add_app_html(r);
+    let add = format!("{}{}", reanalyze_app_html(r), add_app_html(r));
     format!(
         r#"<section class="card rd-below" id="run-details" aria-label="{TAB}"><details class="rd-more"{more_open}><summary><span class="rd-sum">{TAB}{dot}</span><svg class="ic chev" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></summary><div class="rd-body">{list}</div></details>{add}<div class="rd-remove-app" role="group" aria-labelledby="rd-remove-h"><h3 class="rd-h" id="rd-remove-h">Remove this run</h3><div class="rd-row-app"><button type="button" class="{class}" data-delete="{id}">{trash}<span>{label}</span></button>{why}</div></div></section>"#,
         id = esc(&r.id),

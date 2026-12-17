@@ -914,3 +914,86 @@ fn settings_folders_are_listed_added_and_removed() {
     assert_eq!(list(&dir), [r"D:\t0"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `config tier-zero add` with a pattern prints its preview against the
+/// environment's latest analysis, as the Settings page shows it, and asks
+/// for `--force` when it matches nothing or more than a tenth of it.
+#[test]
+fn tier_zero_patterns_are_previewed() {
+    let dir = workspace("t0-patterns");
+    let ws = dir.to_str().unwrap();
+    let forest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/forest");
+    let forest = forest.to_str().unwrap();
+    // No run yet: said, and saved.
+    let out = ok(&run(
+        &dir,
+        &["config", "--workspace", ws, "tier-zero", "add", "T0-*"],
+    ));
+    assert!(
+        out.contains("T0-*: There is no run yet to preview this pattern against."),
+        "{out}"
+    );
+    ok(&run(
+        &dir,
+        &["config", "--workspace", ws, "tier-zero", "remove", "T0-*"],
+    ));
+    ok(&run(
+        &dir,
+        &[
+            "run",
+            "--save",
+            "--workspace",
+            ws,
+            "--env",
+            "Default",
+            "-i",
+            forest,
+        ],
+    ));
+    let add = |args: &[&str]| {
+        let mut all = vec!["config", "--workspace", ws, "tier-zero", "add"];
+        all.extend_from_slice(args);
+        run(&dir, &all)
+    };
+    let out = ok(&add(&["SVC_*"]));
+    assert!(
+        out.contains("SVC_*: This pattern matches 2 objects in the latest run. Neither of them is Tier Zero yet, so it adds both."),
+        "{out}"
+    );
+    assert!(
+        out.contains("New to Tier Zero   User       SVC_SQL@CONTOSO.LOCAL"),
+        "{out}"
+    );
+    assert!(
+        out.contains("New objects that match are added at every analysis."),
+        "{out}"
+    );
+    // Everything: refused without --force, and nothing is saved.
+    let e = err(&add(&["*"]));
+    assert!(
+        e.contains("This pattern matches 25 of the 33 objects"),
+        "{e}"
+    );
+    assert!(e.contains("Add --force to add it anyway."), "{e}");
+    // Nothing yet: said, and added, as the app does.
+    let out = ok(&add(&["T0-*"]));
+    assert!(
+        out.contains("T0-*: This pattern matches nothing in the latest run yet. It will apply when matching objects appear."),
+        "{out}"
+    );
+    // A name that matches nothing still needs --force.
+    let e = err(&add(&["NOPE@CONTOSO.LOCAL"]));
+    assert!(
+        e.contains("These match no object in the latest analysis"),
+        "{e}"
+    );
+    let list = ok(&run(
+        &dir,
+        &["config", "--workspace", ws, "tier-zero", "list"],
+    ));
+    assert!(list.contains("  SVC_*  (pattern)\n"), "{list}");
+    assert!(list.contains("  T0-*  (pattern)\n"), "{list}");
+    let text = std::fs::read_to_string(dir.join("pathwarden.toml")).unwrap();
+    assert!(text.starts_with("format = 2\n"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

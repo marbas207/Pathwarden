@@ -703,6 +703,20 @@ fn read_index(path: &Path) -> Option<ObjectIndex> {
 /// The run's objects' analysis fields, for queries (blocking), or why
 /// there are none: saved before runs kept them, by a newer Pathwarden, or
 /// damaged.
+/// What the Tier Zero pattern `pattern` matches in the latest run of
+/// `ws`'s environment ([`pathwarden_core::tierzero::preview`]); `None`
+/// without a run. `configured` is the Tier Zero additions saved now. The
+/// Settings page and `pathwarden config tier-zero add` both ask here.
+pub fn tier_zero_preview(
+    ws: &Workspace,
+    pattern: &str,
+    configured: &[String],
+) -> Option<pathwarden_core::tierzero::PatternPreview> {
+    let (_, dir) = latest_with(ws, OBJECTS_FILE)?;
+    let g = graph(&dir)?;
+    Some(pathwarden_core::tierzero::preview(&g, pattern, configured))
+}
+
 pub fn props(
     run_dir: &Path,
 ) -> Result<Arc<pathwarden_core::cypher::RunProps>, pathwarden_core::cypher::NoProps> {

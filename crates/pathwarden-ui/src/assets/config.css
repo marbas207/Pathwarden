@@ -154,6 +154,26 @@ select.sev-pick.is-set { color: var(--ink); font-weight: 650; border-color: colo
 .chip-item .fl-remove .ic { width: 15px; height: 15px; }
 .chip-empty { list-style: none; font-size: 0.88rem; padding: 6px 0; }
 
+/* Tier Zero patterns: the preview under the field, the pattern chips and
+   the box that offers to re-analyze the latest run after a save. */
+.pv { margin-top: 10px; padding: 14px 16px; }
+.pv-line { margin: 0 0 10px; font-size: 0.92rem; }
+.pv-line:last-child { margin-bottom: 0; }
+.pv-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.pv-list li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 7px 8px; border-radius: 8px; }
+.pv-new { font-size: 0.72rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--accent); padding: 3px 8px; border-radius: 6px; background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.pv-more { margin: 8px 0 0; }
+.pv-warn { display: flex; gap: 10px; align-items: flex-start; border-color: color-mix(in srgb, var(--warn) 45%, var(--line)); background: color-mix(in srgb, var(--warn) 9%, var(--card)); }
+.pv-warn > .ic { width: 18px; height: 18px; color: var(--warn); flex: none; margin-top: 2px; }
+.pv-actions { display: flex; gap: 8px; }
+.chip-kind { font-size: 0.68rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--accent); margin-right: 6px; }
+.chip-n { color: var(--muted); font-size: 0.8rem; margin-left: 8px; }
+.chip-n:empty { display: none; }
+.reanalyze { display: flex; gap: 12px; align-items: flex-start; margin-top: 16px; padding: 14px 16px; border-radius: 12px; background: color-mix(in srgb, var(--accent) 8%, var(--card)); border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--line)); }
+.reanalyze > .ic { width: 20px; height: 20px; color: var(--accent); flex: none; margin-top: 2px; }
+.reanalyze p { margin: 0 0 10px; font-size: 0.92rem; }
+.reanalyze p:last-child { margin-bottom: 0; }
+
 /* Accepted risks */
 .risk-list { border: 1px solid var(--line); border-radius: 11px; overflow: hidden; }
 .risk-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 8px 18px; padding: 13px 15px; border-bottom: 1px solid var(--line); }

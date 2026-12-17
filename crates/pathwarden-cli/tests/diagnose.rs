@@ -112,6 +112,7 @@ fn save_with(
         }),
         timings,
         force: true,
+        kept_latest: None,
     };
     assert!(jobs.try_begin(&spec));
     jobs::spawn(jobs.clone(), ws.clone(), spec, false, true);

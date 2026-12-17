@@ -88,6 +88,17 @@ pub fn contain(child: &std::process::Child) -> Contained {
     }
 }
 
+/// Whether process `pid` still runs: `Some(false)` once it has ended,
+/// `None` when this can't be told (another account's process, a system
+/// with no way to look).
+pub fn process_running(pid: u32) -> Option<bool> {
+    match crate::proc_tree::holder(pid) {
+        crate::proc_tree::Holder::Gone => Some(false),
+        crate::proc_tree::Holder::Running { .. } => Some(true),
+        crate::proc_tree::Holder::Unknown => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

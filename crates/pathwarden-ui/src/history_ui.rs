@@ -609,6 +609,7 @@ pub fn point_summary(p: &HistoryPoint, domains: &[String]) -> RunSummary {
         skipped_objects: 0,
         pathwarden: String::new(),
         collection: None,
+        kept_latest: None,
         history: None,
         next_step: None,
         environment: None,

@@ -3,7 +3,12 @@
 # Systems and accounts your organization treats as Tier Zero in addition to the
 # built-in ones (domain controllers, Domain Admins, ...). Typical additions:
 # Entra Connect servers and accounts, PAM / vault servers, backup servers that
-# back up DCs, and hypervisors that host DCs. Object IDs or names.
+# back up DCs, and hypervisors that host DCs. Object IDs or names, or name
+# patterns: * stands for any characters and ? for exactly one ("T0-*"). A
+# pattern makes the users, computers and groups whose name or distinguished
+# name matches it Tier Zero at every analysis; other kinds of object need an
+# exact entry. A file
+# with a pattern is saved as format 2, which releases before 1.0.0-rc.5 refuse.
 tier_zero = [
   # "AADCONNECT01.CONTOSO.LOCAL",
   # "MSOL_1A2B3C4D5E6F@CONTOSO.LOCAL",

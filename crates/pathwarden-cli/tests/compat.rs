@@ -400,11 +400,11 @@ fn a_newer_findings_state_is_refused_and_left_alone() {
 fn a_newer_config_is_refused_and_left_alone() {
     let dir = scratch("newer-config");
     let (_, config) = old_history("0.1.9", &dir);
-    let text = format!("format = 2\n{}", std::fs::read_to_string(&config).unwrap());
+    let text = format!("format = 3\n{}", std::fs::read_to_string(&config).unwrap());
     std::fs::write(&config, &text).unwrap();
     let cfg = config.to_string_lossy().into_owned();
     let mgmt = repo("testdata/mgmt").to_string_lossy().into_owned();
-    let words = "This pathwarden.toml was saved by a newer Pathwarden (format 2). Update \
+    let words = "This pathwarden.toml was saved by a newer Pathwarden (format 3). Update \
                  Pathwarden to read it.";
     for args in [
         &["run", "-c", &cfg, "-i", &mgmt, "--no-outputs"][..],
@@ -415,7 +415,7 @@ fn a_newer_config_is_refused_and_left_alone() {
         assert_eq!(std::fs::read_to_string(&config).unwrap(), text, "{args:?}");
     }
     // Format 1, said or not, is this version's.
-    let one = text.replacen("format = 2", "format = 1", 1);
+    let one = text.replacen("format = 3", "format = 1", 1);
     assert_eq!(
         Config::parse(&one).unwrap().format,
         Some(1),

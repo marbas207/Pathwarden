@@ -1192,6 +1192,7 @@ async fn start_demo(State(st): State<Shared>) -> Response {
             collection: None,
             timings: None,
             force: true,
+            kept_latest: None,
         },
         false,
     )
@@ -1374,6 +1375,14 @@ async fn start_analysis(State(st): State<Shared>, mut form: Multipart) -> Respon
             // Added to a run's collection on purpose: never "already
             // analyzed", as the collection's directory data is the same.
             let force = r.force || r.from.is_some();
+            // Its latest data read again alone: still the latest run's.
+            let kept_latest = match (&r.from, r.inputs.as_slice()) {
+                (Some(f), [one]) => f
+                    .kept_latest
+                    .clone()
+                    .filter(|k| std::path::Path::new(k) == one.as_path()),
+                _ => None,
+            };
             begin(
                 &st,
                 JobSpec {
@@ -1392,6 +1401,7 @@ async fn start_analysis(State(st): State<Shared>, mut form: Multipart) -> Respon
                     collection: r.from.and_then(|f| f.collection),
                     timings: None,
                     force,
+                    kept_latest,
                 },
                 !force,
             )

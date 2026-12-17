@@ -76,6 +76,7 @@ fn ui_analyze_in(
         collection: None,
         timings: None,
         force: false,
+        kept_latest: None,
     };
     assert!(jobs.try_begin(&spec));
     jobs::spawn(jobs.clone(), ws.clone(), spec, false, true);

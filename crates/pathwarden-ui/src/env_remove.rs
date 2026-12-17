@@ -707,11 +707,27 @@ pub fn remove(
         for (moved, item) in plan.items.iter().enumerate() {
             let to = unique(&folder.join(&item.to));
             let made = to.parent().map(fs::create_dir_all).transpose().map(|_| ());
+            // A kept collection an analysis started reading since the plan
+            // was made stays, as the plan would have it.
+            if item.to.starts_with("collections/") && crate::add_data::in_use(&item.from) {
+                return Err(format!(
+                    "Couldn't move {}: an analysis is reading it now. {moved} of {} moved to {} so far; {} is still listed with the rest. Remove it again once the analysis is done.",
+                    item.from.display(),
+                    plan.items.len(),
+                    folder.display(),
+                    plan.name
+                ));
+            }
             let result = made.and_then(|()| {
                 #[cfg(test)]
                 tests::maybe_fail(moved)?;
                 fs::rename(&item.from, &to)
             });
+            // It has left `collections\`: its mark goes too, so no sweep
+            // looks for it.
+            if result.is_ok() && item.to.starts_with("collections/") {
+                crate::add_data::unmark(&item.from);
+            }
             if let Err(e) = result {
                 return Err(format!(
                     "Couldn't move {}: {e}. {moved} of {} moved to {} so far; {} is still listed with the rest. Remove it again to finish.",
@@ -1320,10 +1336,7 @@ fn plan_in(root: &Path, reg: &Registry, id: &str, state: Option<&Path>) -> Resul
     let collections_dir = ws.collections_dir();
     let mut collections = 0;
     let mut seen: Vec<PathBuf> = Vec::new();
-    for (_, s) in &mine {
-        let Some(kept_at) = s.collection.as_ref().and_then(|c| c.kept.as_deref()) else {
-            continue;
-        };
+    for kept_at in mine.iter().flat_map(|(_, s)| s.kept_dirs()) {
         let p = PathBuf::from(kept_at);
         if fs::symlink_metadata(&p).is_err() {
             continue;
@@ -1339,13 +1352,18 @@ fn plan_in(root: &Path, reg: &Registry, id: &str, state: Option<&Path>) -> Resul
             continue;
         }
         seen.push(real.clone());
+        if crate::add_data::in_use(&real) {
+            kept.push(format!(
+                "The collection in {} is being read by an analysis now, so it stays. Remove the environment again once the analysis is done.",
+                p.display()
+            ));
+            continue;
+        }
         let shared_run = saved.iter().any(|(_, o)| {
             environments::run_env(reg, o) != id
-                && o.collection
-                    .as_ref()
-                    .and_then(|c| c.kept.as_deref())
-                    .and_then(|k| fs::canonicalize(k).ok())
-                    .is_some_and(|k| k == real)
+                && o.kept_dirs()
+                    .filter_map(|k| fs::canonicalize(k).ok())
+                    .any(|k| k == real)
         });
         if shared_run {
             kept.push(format!(

@@ -758,10 +758,17 @@ async fn sharphound_collects_then_the_analysis_runs() {
     assert!(seen
         .iter()
         .any(|b| b.contains("\"status\":\"collecting\"") || b.contains("\"status\":\"running\"")));
-    // The raw collection is gone; the run records how it was collected.
+    // The raw collection wasn't kept for good: it is kept as the latest
+    // run's, until a newer run arrives; the run records how it was
+    // collected.
     assert!(a.uploads_empty());
-    assert!(!a.state.ws().collections_dir().exists());
     let summary = a.state.ws().summary(&job).expect("run saved");
+    let latest = a.state.ws().collections_dir().join(&job);
+    assert!(latest.is_dir());
+    assert_eq!(
+        summary.kept_latest.as_deref(),
+        Some(latest.display().to_string().as_str())
+    );
     let c = summary.collection.expect("collection recorded");
     assert_eq!(
         (c.method.as_str(), c.scope.as_str()),
@@ -1003,8 +1010,9 @@ async fn other_files_go_with_a_collection_before_and_after() {
     assert!(a.uploads_empty());
 }
 
-/// A collection that wasn't kept has nothing to add to; files
-/// uploaded for a collection that stops are deleted.
+/// A collection that wasn't kept for good is kept as the latest run's,
+/// so it can be added to and analyzed again until a newer run arrives;
+/// files uploaded for a collection that stops are deleted.
 #[cfg(windows)]
 #[tokio::test]
 async fn nothing_to_add_to_without_the_kept_collection() {
@@ -1028,17 +1036,18 @@ async fn nothing_to_add_to_without_the_kept_collection() {
     assert!(pathwarden_ui::opengraph_ui::read_stats(&dir).is_none());
     let (_, _, tab) = a.get(&format!("/runs/{job}/report?embed=1")).await;
     assert!(
-        tab.contains(r#"<button type="button" class="rd-btn" disabled><span>Add files and analyze again</span></button><span class="why">The raw collection wasn&#39;t kept. Tick Keep the raw collection next time.</span>"#),
+        tab.contains(r#"<button type="button" class="rd-btn" data-pw-run="add-data"><span>Add files and analyze again</span></button>"#),
         "{tab}"
     );
-    let (s, v, _) = a
-        .post_form("/api/analyze", &[("from", &job)], &[("x.json", b"{}")])
-        .await;
-    assert_eq!(s, StatusCode::BAD_REQUEST);
-    assert!(v["error"]
-        .as_str()
-        .unwrap()
-        .starts_with("The raw collection wasn't kept"));
+    assert!(
+        tab.contains(r#"<button type="button" class="rd-btn" data-pw-run="reanalyze"><span>Re-analyze with current settings</span></button>"#),
+        "{tab}"
+    );
+    let latest = a.state.ws().collections_dir().join(&job);
+    assert_eq!(
+        a.state.ws().summary(&job).unwrap().kept_latest,
+        Some(latest.display().to_string())
+    );
 
     // Staged for a collection that stops: deleted with it.
     let slow = slow_sharphound(&a.dir.join("tools"));

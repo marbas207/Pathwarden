@@ -843,6 +843,39 @@ fn action_name_of(t: &Table, i: usize) -> String {
         .unwrap_or_else(|| format!("action-{}", i + 1))
 }
 
+/// Whether a document's `tier_zero` holds a name pattern.
+fn has_pattern(doc: &DocumentMut) -> bool {
+    doc.get("tier_zero")
+        .and_then(Item::as_array)
+        .is_some_and(|a| {
+            a.iter()
+                .any(|v| v.as_str().is_some_and(crate::object_index::is_pattern))
+        })
+}
+
+/// Writes `format = 2` at the top of `doc` while its `tier_zero` holds a
+/// name pattern, and takes it off once none does: the oldest format that
+/// holds what the file says (docs/dev/formats.md). A release before
+/// 1.0.0-rc.5 would read `T0-*` as a literal name and quietly analyze with
+/// a smaller Tier Zero; format 2 makes it refuse the file instead. A
+/// format this doesn't write (`format = 1` typed by hand, a newer one) is
+/// left as it is.
+pub fn sync_format(doc: &mut DocumentMut) {
+    use crate::config::PATTERN_FORMAT;
+    let patterns = has_pattern(doc);
+    let root = doc.as_table_mut();
+    let current = root.get("format").and_then(Item::as_integer);
+    if patterns {
+        if matches!(current, None | Some(1)) {
+            root.insert("format", toml_edit::value(i64::from(PATTERN_FORMAT)));
+            // First among the keys, as the policy has it: "at the top".
+            root.sort_values_by(|a, _, b, _| (a.get() != "format").cmp(&(b.get() != "format")));
+        }
+    } else if current == Some(i64::from(PATTERN_FORMAT)) {
+        root.remove("format");
+    }
+}
+
 /// A `pathwarden.toml` open for editing.
 pub struct ConfigDoc {
     doc: DocumentMut,
@@ -886,8 +919,12 @@ impl ConfigDoc {
         }
     }
 
+    /// The file's text, in the oldest format that holds it
+    /// ([`sync_format`]).
     pub fn text(&self) -> String {
-        self.doc.to_string()
+        let mut doc = self.doc.clone();
+        sync_format(&mut doc);
+        doc.to_string()
     }
 
     /// The document, for the shared settings' merge.
@@ -1956,6 +1993,7 @@ impl ConfigDoc {
             key.leaf_decor_mut().set_prefix("");
         }
         renumber(&mut out);
+        sync_format(&mut out);
         format!("{header}{out}").replace("\r\n", "\n")
     }
 
@@ -2224,6 +2262,66 @@ fn json_value(j: &serde_json::Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// docs/dev/formats.md: `format = 2` is written only while `tier_zero`
+    /// holds a pattern, so a release that would read it as a literal name
+    /// refuses the file; without one the file stays format 1.
+    #[test]
+    fn a_pattern_raises_the_format() {
+        let mut d = ConfigDoc::template();
+        d.set_tier_zero(&["BACKUP01.CONTOSO.LOCAL".into()]).unwrap();
+        assert!(!d.text().contains("format ="), "{}", d.text());
+        d.set_tier_zero(&["BACKUP01.CONTOSO.LOCAL".into(), "T0-*".into()])
+            .unwrap();
+        let text = d.text();
+        assert!(text.starts_with("format = 2\n"), "{text}");
+        let c = check(&text).unwrap();
+        assert_eq!(c.format, Some(2));
+        assert_eq!(c.tier_zero, ["BACKUP01.CONTOSO.LOCAL", "T0-*"]);
+        // A release that reads only format 1 refuses it.
+        let raw: toml::Table = text.parse().unwrap();
+        assert!(!crate::formats::of_toml(&raw, "format", 1).is_known());
+        // Saved again from the file: still once, still at the top.
+        let mut again = ConfigDoc::parse(&text).unwrap();
+        again
+            .set_tier_zero(&["T0-*".into(), "SRV-??".into()])
+            .unwrap();
+        assert_eq!(again.text().matches("format =").count(), 1);
+        // The pattern removed: back to format 1, without the key.
+        again
+            .set_tier_zero(&["BACKUP01.CONTOSO.LOCAL".into()])
+            .unwrap();
+        let back = again.text();
+        assert!(!back.contains("format ="), "{back}");
+        assert!(crate::formats::of_toml(&back.parse().unwrap(), "format", 1).is_known());
+        // A hand-written format 1 without patterns is left alone.
+        let mut one = ConfigDoc::parse("format = 1\ntier_zero = [\"A\"]\n").unwrap();
+        one.set_tier_zero(&["B".into()]).unwrap();
+        assert!(one.text().starts_with("format = 1\n"));
+        // The shared settings file says the same.
+        let mut d = ConfigDoc::parse("tier_zero = [\"T0-*\"]\n").unwrap();
+        d.set_tier_zero(&["T0-*".into()]).unwrap();
+        let shared = d.shared_text("", &|k| k == "tier_zero", &|_| true, &[], None);
+        assert!(shared.starts_with("format = 2\n"), "{shared}");
+        let shared = d.shared_text(
+            "",
+            &|k| k == "tier_zero",
+            &|_| true,
+            &[],
+            Some("format = 2\ntier_zero = [\"T0-*\"]\n"),
+        );
+        assert_eq!(shared.matches("format =").count(), 1, "{shared}");
+        let plain = ConfigDoc::parse("tier_zero = [\"A\"]\n")
+            .unwrap()
+            .shared_text(
+                "",
+                &|k| k == "tier_zero",
+                &|_| true,
+                &[],
+                Some("format = 2\ntier_zero = [\"T0-*\"]\n"),
+            );
+        assert!(!plain.contains("format ="), "{plain}");
+    }
 
     /// What counts as moving the history: another backend, folder,
     /// repository or branch; the defaults written out or left out, and the

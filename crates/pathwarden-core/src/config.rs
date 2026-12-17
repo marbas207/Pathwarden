@@ -53,11 +53,12 @@ pub enum ConfigError {
 pub struct Config {
     /// The file's format (docs/dev/formats.md): absent means 1. A file of a
     /// newer format than [`CONFIG_FORMAT`] is refused, never read as this
-    /// version's or rewritten. Pathwarden writes it only once a format
-    /// after 1 exists, since 0.1.9 and earlier refuse a key they don't
-    /// know here.
+    /// version's or rewritten. Pathwarden writes `format = 2` only while
+    /// `tier_zero` holds a name pattern, which a format 1 reader would take
+    /// for a literal name ([`crate::config_edit::sync_format`]).
     pub format: Option<u32>,
-    /// Extra object IDs or names to treat as Tier Zero.
+    /// Extra object IDs, names or SIDs to treat as Tier Zero, and name
+    /// patterns (an entry with `*` or `?`, [`crate::tierzero::mark`]).
     pub tier_zero: Vec<String>,
     pub rules: RulesConfig,
     pub suppress: Vec<Suppression>,
@@ -1552,8 +1553,13 @@ impl std::fmt::Display for ConfigWarning {
 }
 
 /// The newest `pathwarden.toml` format this version reads
-/// ([`Config::format`], docs/dev/formats.md).
-pub const CONFIG_FORMAT: u32 = 1;
+/// ([`Config::format`], docs/dev/formats.md). Format 2 (1.0.0-rc.5) is a
+/// file whose `tier_zero` holds a name pattern; one without is still
+/// written as format 1.
+pub const CONFIG_FORMAT: u32 = 2;
+
+/// The format a file whose `tier_zero` holds a pattern is written in.
+pub const PATTERN_FORMAT: u32 = 2;
 
 /// What a `pathwarden.toml` of a newer format says.
 pub fn newer_config_words(format: i64) -> String {
@@ -2316,11 +2322,11 @@ mod tests {
     fn the_format_key() {
         assert_eq!(Config::parse("").unwrap().format, None);
         assert_eq!(Config::parse("format = 1\n").unwrap().format, Some(1));
-        let e = Config::parse("format = 2\n[rules]\nstale_days = \"soon\"\nnew_thing = 1\n")
+        let e = Config::parse("format = 3\n[rules]\nstale_days = \"soon\"\nnew_thing = 1\n")
             .unwrap_err()
             .to_string();
         assert!(
-            e.contains("This pathwarden.toml was saved by a newer Pathwarden (format 2)."),
+            e.contains("This pathwarden.toml was saved by a newer Pathwarden (format 3)."),
             "{e}"
         );
         for bad in ["format = 0\n", "format = \"2\"\n", "format = -1\n"] {

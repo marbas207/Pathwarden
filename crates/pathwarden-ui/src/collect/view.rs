@@ -477,7 +477,7 @@ pub fn wizard(
         r##"<section class="wiz-step card" data-step="6" aria-labelledby="s6-title" hidden>
   <div id="collect-ready">
     <header class="ws-head"><span class="ws-ic">{i_radar}</span><div><h2 class="sub" id="s6-title" tabindex="-1">Ready to collect</h2><p class="muted" id="ready-summary"></p></div></header>
-    <label class="toggle"><input type="checkbox" id="keep"{keep}><span class="t-body"><strong>Keep the raw collection</strong><span>Kept on this computer, with this environment's runs. Otherwise it's deleted after the analysis, because it maps your whole domain.</span></span></label>
+    <label class="toggle"><input type="checkbox" id="keep"{keep}><span class="t-body"><strong>Keep the raw collection</strong><span>Pathwarden keeps this collection with the environment's runs. Otherwise it keeps only the latest run's collection, so you can analyze it again, and deletes it when a newer run arrives, because a collection maps your whole domain.</span></span></label>
     <div class="also" id="also">
       <h3>Add other data <span class="muted small">(optional)</span></h3>
       <p class="muted small">AzureHound, OpenGraph or SharpHound files. They are read with the collection when it finishes.</p>

@@ -527,7 +527,13 @@ impl Workspace {
         let Some(dir) = self.run_dir(id) else {
             return Ok(false);
         };
+        let summary = self.summary(id);
         fs::remove_dir_all(&dir).with_context(|| format!("deleting {}", dir.display()))?;
+        // The data it kept as the latest run's goes with it, unless another
+        // run reads it ([`crate::add_data::remove_kept_latest`]).
+        if let Some(s) = summary {
+            crate::add_data::remove_kept_latest(self, &s);
+        }
         Ok(true)
     }
 }
@@ -726,6 +732,13 @@ pub struct RunSummary {
     /// Absent in older summaries and for uploads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collection: Option<CollectionInfo>,
+    /// Where the data this run analyzed is kept until a newer run of its
+    /// environment arrives ([`crate::add_data::prune_latest`]): the latest
+    /// run's collection or upload, which "Re-analyze with current
+    /// settings" reads again. A collection the user chose to keep is in
+    /// `collection.kept` instead. A path on this computer: never shared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_latest: Option<String>,
     /// Whether the run was recorded in the run history (the state that
     /// `pathwarden run` keeps), and anything to know about that. Absent for
     /// runs from before the UI recorded runs ("local only").
@@ -948,6 +961,18 @@ impl CollectionInfo {
 }
 
 impl RunSummary {
+    /// The folders on this computer that hold the data the run analyzed:
+    /// the collection the user kept, and the one kept as the latest run's.
+    pub fn kept_dirs(&self) -> impl Iterator<Item = &str> {
+        self.collection
+            .as_ref()
+            .and_then(|c| c.kept.as_deref())
+            .into_iter()
+            .chain(self.kept_latest.as_deref())
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+    }
+
     pub fn new(id: &str, created_at: i64, source: String, demo: bool, a: &Analysis) -> Self {
         let t0 = &a.posture.tier_zero;
         let c = &a.posture.findings;
@@ -989,6 +1014,7 @@ impl RunSummary {
             skipped_objects: a.stats.skipped_objects.len(),
             pathwarden: env!("CARGO_PKG_VERSION").to_string(),
             collection: None,
+            kept_latest: None,
             history: None,
             environment: None,
             env_name: None,

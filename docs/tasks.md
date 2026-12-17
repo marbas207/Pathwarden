@@ -185,6 +185,42 @@ More: [Finding actions](ui.md#finding-actions).
 pathwarden config rules set --severity PW-002=critical --env Demo
 ```
 
+## Add to Tier Zero
+
+### In the app
+
+1. In the rail, click **Settings**. **Additional Tier Zero** is first.
+2. Search for an object and pick it, or type a name pattern such as
+   `T0-*`: `*` stands for any characters and `?` for exactly one. A pattern
+   matches the users, computers and groups whose name or distinguished name
+   fits it. While you type, the
+   preview says how many objects of the latest run it matches, how many of
+   them are already Tier Zero, and shows up to 20 of them.
+3. Click **Add pattern** (or **Add**). A pattern that matches more than a
+   tenth of the latest run's objects asks first: **Add it anyway** or
+   **Cancel**.
+4. Click **Save Tier Zero**, then **Re-analyze with current settings** to
+   see the paths and findings with it now. Nothing is collected again.
+
+### On the command line
+
+```powershell
+pathwarden config tier-zero add "T0-*" --env Lab
+pathwarden config tier-zero list --env Lab
+pathwarden run --save -i run:latest --env Lab
+```
+
+`add` prints the pattern's preview. A pattern that matches nothing yet is
+added, and applies when matching objects appear. A pattern that matches
+more than a tenth of the latest run's objects needs
+`--force`, and so does a name that matches no object. `list` marks patterns `(pattern)`. `-i run:latest` reads the
+latest run's collection again (`run:<ID>` names another run whose
+collection was kept).
+
+A `pathwarden.toml` with a pattern is saved as format 2: Pathwarden
+releases before 1.0.0-rc.5 refuse it instead of reading `T0-*` as a name
+([File formats](dev/formats.md#settings)).
+
 ## Explore a path
 
 ![Exploring a path in the app](images/explore-a-path.gif)

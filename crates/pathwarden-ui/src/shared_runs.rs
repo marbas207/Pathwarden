@@ -347,6 +347,7 @@ pub fn redact_summary(s: &RunSummary) -> RunSummary {
     out.environment = None;
     out.assigned = None;
     out.shared = None;
+    out.kept_latest = None;
     if let Some(c) = &mut out.collection {
         c.kept = None;
         c.warnings = c.warnings.iter().map(|w| scrub_path_words(w)).collect();
@@ -1904,6 +1905,7 @@ fn load_one(
     s.collected_at = s.collected_at.map(|t| t.min(now));
     s.environment = (!ws.is_default_env()).then(|| ws.env_id().to_string());
     s.assigned = None;
+    s.kept_latest = None;
     if let Some(c) = &mut s.collection {
         c.kept = None;
     }

@@ -1201,6 +1201,8 @@ fn run_command(mut command: Command) -> Result<ExitCode> {
     // "Add files and analyze again" does: found in --env's runs, else in
     // every environment of the workspace.
     let mut from_runs = pathwarden_ui::add_data::Resolved::default();
+    // A run's kept collection is kept from any prune while this reads it.
+    let mut _reading = pathwarden_ui::add_data::InUse::default();
     if let Some(input) = command.input_mut() {
         if pathwarden_ui::add_data::names_a_run(&input.input) {
             let ws = pathwarden_ui::environments::cli_workspace_or_current(
@@ -1213,6 +1215,10 @@ fn run_command(mut command: Command) -> Result<ExitCode> {
                 input.env.env.is_none(),
             )
             .map_err(anyhow::Error::msg)?;
+            // Checked again once marked: a prune may have taken it first.
+            _reading =
+                pathwarden_ui::add_data::InUse::mark_checked(&ws.collections_dir(), &input.input)
+                    .map_err(anyhow::Error::msg)?;
         }
     }
     // `--env NAME`: the environment's config, and its history for the
@@ -1425,7 +1431,9 @@ fn run_command(mut command: Command) -> Result<ExitCode> {
             let (source, collection) = from_runs
                 .saved_as()
                 .unwrap_or_else(|| (source_words(&input.input), None));
+            let kept_latest = from_runs.kept_latest(&input.input);
             return save_cmd::save(save_cmd::SaveArgs {
+                kept_latest,
                 source,
                 inputs: input.input.clone(),
                 workspace: input.env.env_workspace.as_deref(),
@@ -2793,6 +2801,7 @@ fn collect_cmd(mut c: CollectCommand) -> Result<ExitCode> {
         fail_on: None,
         verbose,
         collected_into: Some(&out),
+        kept_latest: None,
     })
     .inspect(|_| memory("after analysis"))?;
     Ok(partly(failed, code))

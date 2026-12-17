@@ -453,6 +453,12 @@ pub struct Slice {
     #[serde(default)]
     pub trusts: Vec<TrustInfo>,
     pub findings: Vec<SliceFinding>,
+    /// The Tier Zero name patterns that made objects of the run Tier Zero
+    /// ([`crate::tierzero::pattern_reason`]): a re-read object is matched
+    /// against them again, as the analysis would. Absent in slices saved
+    /// before patterns (none applied then).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tier_zero_patterns: Vec<String>,
 }
 
 /// The nodes of a finding's example path (paths name nodes, not IDs).
@@ -736,13 +742,32 @@ impl Slice {
                 }
             }
         }
+        let mut tier_zero_patterns: Vec<String> = g
+            .nodes()
+            .filter_map(|(_, n)| tierzero::pattern_of_reason(n.tier_zero_reason.as_deref()?))
+            .map(str::to_string)
+            .collect();
+        tier_zero_patterns.sort();
+        tier_zero_patterns.dedup();
         Slice {
             version: SLICE_VERSION,
             nodes: keep.iter().map(|&ix| g.node(ix).clone()).collect(),
             edges,
             trusts: trusts.to_vec(),
             findings: out_findings,
+            tier_zero_patterns,
         }
+    }
+
+    /// Adds the run's configured Tier Zero patterns
+    /// ([`crate::ingest::IngestStats::tier_zero_patterns`]), also those
+    /// that matched nothing then: an object renamed into one is Tier Zero
+    /// after a re-read, as the next analysis would have it.
+    pub fn with_patterns(mut self, patterns: &[String]) -> Slice {
+        self.tier_zero_patterns.extend(patterns.iter().cloned());
+        self.tier_zero_patterns.sort();
+        self.tier_zero_patterns.dedup();
+        self
     }
 
     /// The domain of each object of the slice, by ID, lower case: its own
@@ -880,6 +905,14 @@ impl Slice {
             if refresh.contains(&n.id) && crate::mgmt::is_plane_reason(n) {
                 extra_tier_zero.push(n.id.clone());
             }
+            // Configured as Tier Zero by its ID or name: the settings
+            // still say so, whatever the re-read returns. (A pattern is
+            // matched again below.)
+            if refresh.contains(&n.id)
+                && n.tier_zero_reason.as_deref() == Some(tierzero::CONFIGURED_REASON)
+            {
+                extra_tier_zero.push(n.id.clone());
+            }
             let mut node = if refresh.contains(&n.id) {
                 match fresh.lookup(&n.id).map(|ix| fresh.node(ix)) {
                     Some(f) if !f.placeholder => {
@@ -1010,6 +1043,9 @@ impl Slice {
         }
 
         postprocess::run(&mut g);
+        // The run's patterns, matched again against the re-read objects'
+        // names, as the analysis matches them.
+        extra_tier_zero.extend(self.tier_zero_patterns.iter().cloned());
         tierzero::mark(&mut g, &extra_tier_zero);
         Merged {
             graph: g,
@@ -1707,6 +1743,71 @@ mod tests {
         let r = s.retest_with(&f, &fresh, &wrong_dc, NOW).unwrap();
         eprintln!("#20 verdict today: {:?} {:?}", r.verdict, r.details);
         assert_eq!(r.verdict, Verdict::CantTell, "{r:?}");
+    }
+
+    /// A re-read object made Tier Zero by a pattern stays Tier Zero while
+    /// its name still matches, as the next analysis would have it.
+    #[test]
+    fn retests_match_tier_zero_patterns_again() {
+        let a = crate::analyze::run(
+            &[forest()],
+            &Default::default(),
+            &["SVC_SQL*".to_string()],
+            &mut |_| {},
+        )
+        .unwrap();
+        let s = Slice::build(&a.graph, &a.stats.trusts, &a.findings);
+        let s: Slice = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(s.tier_zero_patterns, ["SVC_SQL*"]);
+        // The finding whose target is Tier Zero only through the pattern.
+        let f = s
+            .findings
+            .iter()
+            .find(|f| {
+                f.targetable()
+                    && a.findings
+                        .iter()
+                        .any(|x| x.fingerprint == f.fingerprint && x.summary.contains("SVC_SQL*"))
+            })
+            .expect("a finding on SVC_SQL as Tier Zero")
+            .fingerprint
+            .clone();
+        let ids = refresh_of(&s, &f);
+        let same = reread(&ids, |_| {});
+        assert_eq!(
+            s.retest(&f, &same, NOW).unwrap().verdict,
+            Verdict::StillOpen
+        );
+        // Renamed out of the pattern: no longer Tier Zero, so fixed.
+        let renamed = reread(&ids, |o| {
+            if o["Properties"]["name"] == "SVC_SQL@CONTOSO.LOCAL" {
+                o["Properties"]["name"] = "SQL_SERVICE@CONTOSO.LOCAL".into();
+            }
+        });
+        assert_eq!(s.retest(&f, &renamed, NOW).unwrap().verdict, Verdict::Fixed);
+        // Without the patterns (a slice saved before them), the re-read
+        // object would quietly drop out of Tier Zero.
+        let mut old = s.clone();
+        old.tier_zero_patterns.clear();
+        assert_eq!(old.retest(&f, &same, NOW).unwrap().verdict, Verdict::Fixed);
+
+        // Renamed into another configured pattern that matched nothing at
+        // the run: still Tier Zero, so still open.
+        let a = crate::analyze::run(
+            &[forest()],
+            &Default::default(),
+            &["SVC_SQL*".to_string(), "SQL_SERVICE*".to_string()],
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(a.stats.tier_zero_patterns, ["SVC_SQL*", "SQL_SERVICE*"]);
+        let s = Slice::build(&a.graph, &a.stats.trusts, &a.findings)
+            .with_patterns(&a.stats.tier_zero_patterns);
+        assert_eq!(s.tier_zero_patterns, ["SQL_SERVICE*", "SVC_SQL*"]);
+        assert_eq!(
+            s.retest(&f, &renamed, NOW).unwrap().verdict,
+            Verdict::StillOpen
+        );
     }
 
     #[test]

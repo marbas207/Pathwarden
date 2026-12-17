@@ -58,7 +58,10 @@ job runs at a time; Home links back to it.
    and local groups from every computer.
 5. **Check**: a connection check. A failure says which screen to fix.
 6. **Collect**: **Start collecting**. **Keep the raw collection** keeps the
-   files; **Analyze other data with it** adds AzureHound or OpenGraph files.
+   files for good. Without it, Pathwarden keeps only the latest run's
+   collection, for **Re-analyze with current settings**, and deletes it when
+   a newer run arrives. **Analyze other data with it** adds AzureHound or
+   OpenGraph files.
 
 What each choice reads: [collect.md](collect.md#what-each-method-collects).
 
@@ -92,6 +95,28 @@ and **Mappings** ([opengraph.md](opengraph.md)) edit the environment's
 the next analysis. A page says something at its top only when there is
 something to do: the file can't be loaded, the shared settings can't be
 read, or a setting has two values.
+
+After a save, **Re-analyze with current settings** analyzes the latest
+run's collection again as a new run, without collecting again; the same
+button is in a run's **Run details**. A run whose collection is gone says
+so instead.
+
+**Additional Tier Zero** takes objects (search and pick one, or type its
+name or SID) and name patterns. In a pattern, `*` stands for any
+characters and `?` for exactly one. A pattern matches users, computers and
+groups by their name or distinguished name: `T0-*` makes every user,
+computer and group named T0-something Tier Zero, at every analysis. Other
+kinds of object (OUs, GPOs, containers, certificate templates) are added
+by picking them or typing their name. While you type a pattern, a preview says how many
+objects of the latest run it matches and how many of them are already Tier
+Zero, and lists up to 20 of them, the ones new to Tier Zero first. A
+pattern that matches more than a tenth of the latest run's objects asks
+first (**Add it anyway**), because with that much in Tier Zero Pathwarden
+can't show which paths lead to it; saving such a pattern without that
+choice is refused. A saved pattern's chip shows how many objects it
+matches. A name written before patterns existed that has `*` or `?` in it
+still means that one object, as long as an object of that exact name or
+SID is in the data.
 
 **Settings › Logs** keeps this computer's logs and crash reports: **Open
 logs folder** opens it. After Pathwarden stopped unexpectedly, the card
@@ -308,7 +333,14 @@ is still accepted and changes nothing.
 
 Everything stays in the workspace, private to your account:
 `%LOCALAPPDATA%\Pathwarden` on Windows, `~/.local/share/pathwarden` on
-Linux. Uploads are deleted after the analysis. Passwords are never saved.
+Linux. Pathwarden keeps the latest run's collection or upload in the
+workspace's `collections` folder, so it can be analyzed again with new
+settings. It deletes it when a newer run of the environment arrives, or
+when you delete the run, unless another run still reads it; one an
+analysis reads at that moment goes at the next run instead. A collection
+maps your whole domain and takes as much disk space as its files; **Keep
+the raw collection** keeps one for good, and Pathwarden never deletes
+that one. Passwords are never saved.
 The app connects only to your domain controllers, the computers a Full
 collection or retest reads, and a git history's repository.
 

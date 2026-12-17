@@ -35,6 +35,8 @@ pub fn routes() -> Router<Shared> {
     Router::new()
         .route("/settings", get(page))
         .route("/api/settings/tier-zero", post(save_tier_zero))
+        .route("/api/settings/tier-zero/preview", get(preview_tier_zero))
+        .route("/api/settings/tier-zero/counts", get(tier_zero_counts))
         .route(
             "/api/settings/settings-folders",
             post(save_settings_folders),
@@ -314,32 +316,37 @@ pub(crate) fn json_error(status: StatusCode, message: impl Into<String>) -> Resp
 }
 
 /// The note shown after a save: changes apply to the next analysis, and how
-/// to run one now. The latest run can only be repeated when its inputs
-/// still exist (the demo always does; uploads are deleted after analysis).
+/// to run one now. The latest run can be repeated while its data is here
+/// ([`crate::add_data::reanalyze_of`]: the demo, the latest run's kept
+/// collection or upload, or the folder it read).
 pub(crate) fn after_save(st: &AppState) -> String {
+    use crate::add_data::{reanalyze_of, Reanalyze, REANALYZE_BUTTON};
     let runs = st.ws().runs();
-    let action = match runs.first() {
+    let latest = runs.iter().max_by_key(|r| (r.created_at, r.created_ms));
+    let action = match latest {
         _ if st.jobs.running().is_some() => {
-            "An analysis is running now; it started before this change.".to_string()
+            "An analysis is running now. It started before this change.".to_string()
         }
-        None => r#"No run yet. <a href="/analyze">Analyze a collection</a> or try the demo first."#.into(),
-        Some(r) if r.demo => format!(
-            r#"<button type="button" class="btn small-btn" data-demo data-demo-again>{} Re-analyze the demo</button>"#,
-            icon("i-play")
-        ),
-        // A network path is not even looked at (that would sign in to it).
-        Some(r)
-            if !crate::security::is_network_path(&r.source)
-                && std::path::Path::new(&r.source).exists() =>
-        {
-            format!(
-            r#"<button type="button" class="btn small-btn" data-rerun-path="{}" data-rerun-env="{}">{} Re-analyze the latest run</button>"#,
-            esc(&r.source),
-            esc(&st.env_id()),
-            icon("i-play")
-        )
-        }
-        Some(_) => "The latest run's collection is gone. <a href=\"/analyze\">Analyze a collection</a> to see the change.".into(),
+        None => r#"There is no run yet. <a href="/analyze">Analyze a collection</a> or try the demo first."#.into(),
+        Some(r) => match reanalyze_of(r) {
+            Reanalyze::Demo => format!(
+                r#"<button type="button" class="btn small-btn" data-demo data-demo-again>{} Re-analyze the demo</button>"#,
+                icon("i-play")
+            ),
+            Reanalyze::Kept => format!(
+                r#"<button type="button" class="btn small-btn" data-reanalyze-run="{}" data-rerun-env="{}">{} {REANALYZE_BUTTON}</button>"#,
+                esc(&r.id),
+                esc(&st.env_id()),
+                icon("i-sync")
+            ),
+            Reanalyze::Path(p) => format!(
+                r#"<button type="button" class="btn small-btn" data-rerun-path="{}" data-rerun-env="{}">{} {REANALYZE_BUTTON}</button>"#,
+                esc(&p),
+                esc(&st.env_id()),
+                icon("i-sync")
+            ),
+            Reanalyze::Not(why) => esc(why),
+        },
     };
     format!(
         r#"<div class="saved-note card" id="saved" hidden role="status">{}<div><strong>Saved.</strong> Changes apply to the next run. <span class="saved-action">{action}</span></div><button type="button" class="fl-remove" id="saved-close" aria-label="Close">{}</button></div>"#,
@@ -422,14 +429,20 @@ pub(crate) fn applies_parts(c: &Config) -> Option<String> {
         || r.krbtgt_age_days != d.krbtgt_age_days
         || r.sso_key_age_days != d.sso_key_age_days
         || r.severity != d.severity;
+    let patterns = c
+        .tier_zero
+        .iter()
+        .filter(|t| pathwarden_core::object_index::is_pattern(t))
+        .count();
     let parts: Vec<String> = [
         count(c.zones.len(), "Privilege Zone", "Privilege Zones"),
         count(c.suppress.len(), "accepted risk", "accepted risks"),
         count(
-            c.tier_zero.len(),
+            c.tier_zero.len() - patterns,
             "extra Tier Zero object",
             "extra Tier Zero objects",
         ),
+        count(patterns, "Tier Zero pattern", "Tier Zero patterns"),
         count(r.disabled.len(), "check turned off", "checks turned off"),
         tuned.then(|| "custom rule thresholds".to_string()),
     ]
@@ -590,7 +603,9 @@ fn render(
     let mut chips = String::new();
     for t in &c.tier_zero {
         let from = mark("tier_zero", &t.trim().to_lowercase());
-        if here.contains(t) {
+        if pathwarden_core::object_index::is_pattern(t) {
+            pattern_chip(&mut chips, t, here.contains(t), &from);
+        } else if here.contains(t) {
             chip_here(&mut chips, t);
         } else {
             chip_marked(&mut chips, t, &from);
@@ -598,15 +613,19 @@ fn render(
     }
     let t0_editor = format!(
         r#"{picker}
+<div class="pv card" id="t0-preview" hidden aria-live="polite"></div>
+<p class="pv-more muted small" id="t0-preview-more" hidden></p>
 <ul class="chiplist" id="t0-list" data-empty="No additions: only the built-in Tier Zero objects are used.">{chips}</ul>
-<div class="card-actions"><button type="button" class="btn primary" data-save><svg class="ic" aria-hidden="true"><use href='#i-check'/></svg> Save Tier Zero</button>{reader}<span class="save-status muted small" aria-live="polite"></span></div>"#,
+<div class="card-actions"><button type="button" class="btn primary" data-save><svg class="ic" aria-hidden="true"><use href='#i-check'/></svg> Save Tier Zero</button>{reader}<span class="save-status muted small" aria-live="polite"></span></div>
+{again}"#,
         picker = picker(
             "t0",
-            "Search users, computers and groups, or type a name or SID",
+            "Search for an object, or type a pattern like T0-*",
             "User,Computer,Group",
             has_index
         ),
         reader = reader("tier_zero"),
+        again = reanalyze_box(st, ctx, crate::add_data::REANALYZE_T0),
     );
     // Changed on both sides: the choice instead of the editor (kept, hidden,
     // for the page's script).
@@ -618,7 +637,7 @@ fn render(
         b,
         r#"<section class="card setting" id="tier-zero" data-section="tier-zero" data-loaded="{loaded}">
 <header><h2 class="sub">Additional Tier Zero{tag}</h2>
-<p class="muted">Built-in Tier Zero is always included. Add what your organization also treats as Tier Zero.{t0_tip}</p></header>
+<p class="muted">Built-in Tier Zero is always included. Add the objects or name patterns your organization also treats as Tier Zero.{t0_tip}</p></header>
 {t0_body}
 </section>
 "#,
@@ -1139,9 +1158,12 @@ accepted it, on which computer and when, and the notes added since. Who accepted
 this environment's settings and, if shared, in the run history.";
 
 /// The Additional Tier Zero card's ⓘ.
-const T0_TIP: &str = "Built in: domain controllers, Domain Admins, Enterprise Admins, CA servers \
-and the other control points. Often added: Entra Connect servers and their sync accounts, PAM or \
-password vaults, servers that back up domain controllers, and the hypervisors that host them.";
+const T0_TIP: &str = "In a pattern, * stands for any characters and ? for exactly one. A pattern \
+matches the users, computers and groups whose name or distinguished name fits it, and every \
+analysis applies it again. Built \
+in: domain controllers, Domain Admins, Enterprise Admins, CA servers and the other control points. \
+Often added: Entra Connect servers and their sync accounts, PAM or password vaults, servers that \
+back up domain controllers, and the hypervisors that host them.";
 
 /// The Rules card's "Severity ⓘ".
 const SEVERITY_TIP: &str = "A set severity rates every finding of the rule, whatever its \
@@ -1220,6 +1242,70 @@ fn sorted_rules() -> Vec<&'static findings::RuleInfo> {
     r
 }
 
+/// A Tier Zero pattern's chip: "PATTERN", the pattern, and how many
+/// objects it matches in the latest run (filled in by the page). `here`
+/// for one added here, not in the repository yet; `mark` as
+/// [`chip_marked`].
+pub(crate) fn pattern_chip(b: &mut String, value: &str, here: bool, mark: &str) {
+    let _ = write!(
+        b,
+        r#"<li class="chip-item chip-pattern{cls}" data-value="{raw}"><span class="chip-kind">Pattern</span><span class="chip-text">{v}</span><span class="chip-n" data-pattern-n></span>{mark}<button type="button" class="fl-remove" data-remove aria-label="Remove {v}">{x}</button></li>"#,
+        cls = if here { " here" } else { "" },
+        raw = pages::attr(value),
+        v = esc(value),
+        mark = if here {
+            r#"<span class="here-mark">here</span>"#
+        } else {
+            mark
+        },
+        x = icon("i-x"),
+    );
+}
+
+/// The box after a change that the latest run doesn't have yet (mock:
+/// "Your latest run still uses the earlier Tier Zero."), with "Re-analyze
+/// with current settings" when its data is still here, and why not
+/// otherwise. Hidden until a save; empty without a run.
+pub(crate) fn reanalyze_box(st: &AppState, ctx: &pages::Ctx, words: (&str, &str)) -> String {
+    use crate::add_data::{reanalyze_of, Reanalyze, REANALYZE_BUTTON};
+    let runs = st.ws().runs();
+    let Some(latest) = runs.iter().max_by_key(|r| (r.created_at, r.created_ms)) else {
+        return String::new();
+    };
+    let (head, text) = words;
+    let env = esc(&st.env_id());
+    let button = |attrs: String| {
+        format!(
+            r#"<button type="button" class="btn" {attrs}>{} {REANALYZE_BUTTON}</button>"#,
+            icon("i-sync")
+        )
+    };
+    let (text, action) = match reanalyze_of(latest) {
+        Reanalyze::Kept => (
+            esc(text),
+            button(format!(
+                r#"data-reanalyze-run="{}" data-rerun-env="{env}""#,
+                esc(&latest.id)
+            )),
+        ),
+        Reanalyze::Path(p) => (
+            esc(text),
+            button(format!(
+                r#"data-rerun-path="{}" data-rerun-env="{env}""#,
+                esc(&p)
+            )),
+        ),
+        Reanalyze::Demo => (esc(text), button("data-demo data-demo-again".into())),
+        Reanalyze::Not(why) => (esc(why), String::new()),
+    };
+    let _ = ctx;
+    format!(
+        r#"<div class="reanalyze" id="t0-reanalyze" hidden role="status">{}<div><p><strong>{}</strong> {text}</p>{action}</div></div>"#,
+        icon("i-sync"),
+        esc(head),
+    )
+}
+
 /// [`chip`] for an addition made here, not in the repository yet.
 pub(crate) fn chip_here(b: &mut String, value: &str) {
     let _ = write!(
@@ -1261,6 +1347,11 @@ pub(crate) fn chip(b: &mut String, value: &str) {
 #[derive(Deserialize)]
 struct TierZeroBody {
     items: Vec<String>,
+    /// The patterns the page confirmed with "Add it anyway": a pattern
+    /// that matches more than a tenth of the latest run is refused
+    /// without it.
+    #[serde(default)]
+    confirm: Vec<String>,
     /// The list as the page loaded it.
     #[serde(default)]
     loaded: Option<Vec<String>>,
@@ -1400,6 +1491,45 @@ async fn save_tier_zero(
     let Some(loaded) = body.loaded else {
         return json_error(StatusCode::BAD_REQUEST, OUT_OF_DATE);
     };
+    // A new pattern that matches too much is confirmed on the page first.
+    let new: Vec<String> = body
+        .items
+        .iter()
+        .filter(|i| pathwarden_core::object_index::is_pattern(i))
+        .filter(|i| {
+            !loaded
+                .iter()
+                .any(|l| l.trim().eq_ignore_ascii_case(i.trim()))
+        })
+        .filter(|i| {
+            !body
+                .confirm
+                .iter()
+                .any(|c| c.trim().eq_ignore_ascii_case(i.trim()))
+        })
+        .cloned()
+        .collect();
+    if !new.is_empty() {
+        let ws = st.ws();
+        let items = body.items.clone();
+        let broad = tokio::task::spawn_blocking(move || {
+            new.into_iter().find(|p| {
+                run_data::tier_zero_preview(&ws, p, &items).is_some_and(|v| v.too_broad())
+            })
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(p) = broad {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "{p} matches more than a tenth of the latest run's objects, so it needs a \
+                     confirmation. Type it again and choose Add it anyway."
+                ),
+            );
+        }
+    }
     edit_answering(&st.ws(), move |d| {
         // Changed since the page was loaded (the command line, another
         // page): saving the page's list would undo that.
@@ -1412,6 +1542,93 @@ async fn save_tier_zero(
         Ok(serde_json::json!({ "loaded": current(d)?.tier_zero }))
     })
     .await
+}
+
+#[derive(Deserialize)]
+struct PreviewQuery {
+    #[serde(default)]
+    p: String,
+}
+
+/// What a Tier Zero pattern matches in the latest run: the counts, the
+/// sentences the page shows, and up to 20 of the objects, the ones new to
+/// Tier Zero first ([`pathwarden_core::tierzero::preview`]).
+async fn preview_tier_zero(State(st): State<Shared>, Query(q): Query<PreviewQuery>) -> Response {
+    let pattern: String = q.p.trim().chars().take(2048).collect();
+    if !pathwarden_core::object_index::is_pattern(&pattern) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "A pattern has * or ? in it, such as T0-*.",
+        );
+    }
+    let configured = load(&st).config.tier_zero;
+    let ws = st.ws();
+    let found = tokio::task::spawn_blocking(move || {
+        run_data::tier_zero_preview(&ws, &pattern, &configured)
+    })
+    .await
+    .ok()
+    .flatten();
+    Json(preview_json(found.as_ref())).into_response()
+}
+
+/// How many objects of the latest run each saved Tier Zero pattern
+/// matches, in one pass ([`pathwarden_core::tierzero::count_matches`]):
+/// the pattern chips' counts. `run` false without a run.
+async fn tier_zero_counts(State(st): State<Shared>) -> Response {
+    let patterns: Vec<String> = load(&st)
+        .config
+        .tier_zero
+        .into_iter()
+        .filter(|t| pathwarden_core::object_index::is_pattern(t))
+        .collect();
+    let ws = st.ws();
+    let found = tokio::task::spawn_blocking(move || {
+        let (_, dir) = run_data::latest_with(&ws, run_data::OBJECTS_FILE)?;
+        let g = run_data::graph(&dir)?;
+        let counts = pathwarden_core::tierzero::count_matches(&g, &patterns);
+        Some(
+            patterns
+                .into_iter()
+                .zip(counts)
+                .collect::<std::collections::BTreeMap<String, usize>>(),
+        )
+    })
+    .await
+    .ok()
+    .flatten();
+    Json(match found {
+        Some(counts) => serde_json::json!({ "run": true, "counts": counts }),
+        None => serde_json::json!({ "run": false }),
+    })
+    .into_response()
+}
+
+/// A pattern's preview as the page reads it: `run` false (and the
+/// sentence) when there is no run to preview against.
+pub fn preview_json(p: Option<&pathwarden_core::tierzero::PatternPreview>) -> serde_json::Value {
+    let Some(p) = p else {
+        return serde_json::json!({
+            "run": false,
+            "text": pathwarden_core::tierzero::NO_RUN_TO_PREVIEW,
+        });
+    };
+    let (broad, broad_why) = p.broad_words();
+    serde_json::json!({
+        "run": true,
+        "pattern": p.pattern,
+        "matched": p.matched,
+        "already": p.already,
+        "adds": p.adds(),
+        "objects": p.objects,
+        "too_broad": p.too_broad(),
+        "headline": p.headline(),
+        "detail": p.detail(),
+        "more": p.more(),
+        "broad": broad,
+        "broad_why": broad_why,
+        "samples": p.samples,
+    })
 }
 
 #[derive(Deserialize)]

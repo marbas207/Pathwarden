@@ -187,7 +187,7 @@ pub fn load_with_progress<P: AsRef<Path>>(
     })?;
     progress.bytes(total, total);
     progress.phase(analyze::Phase::Graph);
-    let (mut graph, stats) = timing::phase("ingest: build graph", || ingestor.finish());
+    let (mut graph, mut stats) = timing::phase("ingest: build graph", || ingestor.finish());
     if stats.files.is_empty() {
         return Err(IngestError::Empty);
     }
@@ -213,5 +213,11 @@ pub fn load_with_progress<P: AsRef<Path>>(
             &opts.not_tier_zero_planes,
         )
     });
+    stats.tier_zero_patterns = opts
+        .extra_tier_zero
+        .iter()
+        .filter(|e| tierzero::acts_as_pattern(&graph, e))
+        .map(|e| e.trim().to_ascii_uppercase())
+        .collect();
     Ok((graph, stats))
 }

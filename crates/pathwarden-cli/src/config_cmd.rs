@@ -187,14 +187,21 @@ enum TierZeroAction {
         #[arg(long, display_order = 903)]
         json: bool,
     },
-    /// Add objects.
+    /// Add objects, or name patterns (`T0-*`): a pattern's preview says
+    /// what it matches in the environment's latest analysis.
     Add {
-        /// The objects: an object ID, or its full name such as NAME@DOMAIN.
+        /// The objects: an object ID, or its full name such as NAME@DOMAIN,
+        /// of any kind. An entry with * or ? is a pattern instead: * stands
+        /// for any characters and ? for exactly one, and every analysis
+        /// makes the users, computers and groups whose name or
+        /// distinguished name matches it Tier Zero.
         #[arg(required = true, value_name = "OBJECT")]
         items: Vec<String>,
-        /// Keep entries that match nothing in the environment's latest
-        /// analysis (they are refused otherwise; a typo would change
-        /// nothing).
+        /// Keep a name that matches no object in the environment's latest
+        /// analysis (it is refused otherwise, as a typo would change
+        /// nothing), or a pattern that matches more than a tenth of its
+        /// objects. A pattern that matches nothing yet
+        /// is added without it: it applies when matching objects appear.
         #[arg(long)]
         force: bool,
     },
@@ -986,6 +993,45 @@ fn settings_folders(t: &Target, action: SettingsFoldersAction) -> Result<()> {
     }
 }
 
+/// A Tier Zero pattern's preview, in the Settings page's words: how much
+/// it matches in the latest analysis, how much of that is new, and up to
+/// 20 of the objects, the ones new to Tier Zero first.
+fn print_preview(pattern: &str, p: Option<&pathwarden_core::tierzero::PatternPreview>) {
+    let Some(p) = p else {
+        println!(
+            "{}: {}",
+            ui::safe(pattern),
+            pathwarden_core::tierzero::NO_RUN_TO_PREVIEW
+        );
+        return;
+    };
+    if p.too_broad() {
+        let (head, why) = p.broad_words();
+        println!("{}: {head} {why}", ui::safe(pattern));
+        return;
+    }
+    println!("{}: {} {}", ui::safe(pattern), p.headline(), p.detail());
+    for s in &p.samples {
+        println!(
+            "  {:<18} {:<10} {}{}",
+            if s.already {
+                "Already Tier Zero"
+            } else {
+                "New to Tier Zero"
+            },
+            s.kind,
+            ui::safe(&s.name),
+            s.dn.as_deref()
+                .map(|d| format!("  {}", ui::safe(d)))
+                .unwrap_or_default()
+        );
+    }
+    let more = p.more();
+    if !more.is_empty() {
+        println!("{more}");
+    }
+}
+
 fn tier_zero(t: &Target, action: TierZeroAction) -> Result<()> {
     let config = load(&t.path)?;
     match action {
@@ -1001,7 +1047,11 @@ fn tier_zero(t: &Target, action: TierZeroAction) -> Result<()> {
             } else {
                 println!("Tier Zero additions in {}:", t.label);
                 for item in &config.tier_zero {
-                    println!("  {}", ui::safe(item));
+                    if pathwarden_core::object_index::is_pattern(item) {
+                        println!("  {}  (pattern)", ui::safe(item));
+                    } else {
+                        println!("  {}", ui::safe(item));
+                    }
                 }
             }
             Ok(())
@@ -1012,22 +1062,43 @@ fn tier_zero(t: &Target, action: TierZeroAction) -> Result<()> {
             let latest = t.ws.as_ref().and_then(|ws| {
                 pathwarden_ui::run_data::latest_with(ws, pathwarden_ui::run_data::OBJECTS_FILE)
             });
-            match latest
+            let graph = latest
                 .as_ref()
-                .and_then(|(_, dir)| pathwarden_ui::run_data::graph(dir))
-            {
+                .and_then(|(_, dir)| pathwarden_ui::run_data::graph(dir));
+            // Each pattern's preview, as the Settings page shows it.
+            let (patterns, names): (Vec<&String>, Vec<&String>) = items
+                .iter()
+                .partition(|i| pathwarden_core::object_index::is_pattern(i));
+            for p in &patterns {
+                let preview = graph
+                    .as_ref()
+                    .map(|g| pathwarden_core::tierzero::preview(g, p, &config.tier_zero));
+                print_preview(p, preview.as_ref());
+                if let Some(pv) = preview.as_ref().filter(|pv| pv.too_broad() && !force) {
+                    let (head, why) = pv.broad_words();
+                    bail!("{head} {why} Add --force to add it anyway.");
+                }
+            }
+            match &graph {
                 Some(g) => {
-                    let unmatched = pathwarden_core::tierzero::unmatched(&g, &items);
-                    if !unmatched.is_empty() && !force {
+                    let unmatched = pathwarden_core::tierzero::unmatched(g, &items);
+                    // A pattern that matches nothing yet is added, as the
+                    // app adds it: it applies when matching objects appear.
+                    let unnames: Vec<&String> = unmatched
+                        .iter()
+                        .filter(|i| !pathwarden_core::tierzero::acts_as_pattern(g, i))
+                        .collect();
+                    if !unnames.is_empty() && !force {
                         bail!(
                             "These match no object in the latest analysis: {}. Use an object ID or its full name (NAME@DOMAIN), or --force to keep them anyway.",
-                            unmatched.iter().map(|s| ui::safe(s)).collect::<Vec<_>>().join(", ")
+                            unnames.iter().map(|s| ui::safe(s)).collect::<Vec<_>>().join(", ")
                         );
                     }
                 }
-                None => eprintln!(
+                None if !names.is_empty() => eprintln!(
                     "Note: There is no analysis to check the names against, so they are saved as given."
                 ),
+                None => {}
             }
             // Added to the list as it is when the save holds the lock, so
             // two adds at once both stay.

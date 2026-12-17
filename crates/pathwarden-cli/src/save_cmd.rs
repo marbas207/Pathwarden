@@ -51,6 +51,9 @@ pub(crate) struct SaveArgs<'a> {
     pub verbose: bool,
     /// `collect --save`: where the collection is (kept when it stops).
     pub collected_into: Option<&'a Path>,
+    /// `run --save -i run:latest`: the latest run's data, read again, is
+    /// still the latest run's ([`pathwarden_ui::add_data::prune_latest`]).
+    pub kept_latest: Option<String>,
 }
 
 /// The workspace, made if there is none yet (a first `collect --save` on a
@@ -220,6 +223,11 @@ pub(crate) fn save(args: SaveArgs) -> Result<ExitCode> {
         .map(|d| d.as_millis() as i64)
         .unwrap_or_default();
     let ws = workspace(args.workspace)?;
+    // What it reads in the workspace's `collections` is kept from any
+    // prune (the app's too) while it reads it.
+    let _reading =
+        pathwarden_ui::add_data::InUse::mark_checked(&ws.collections_dir(), &args.inputs)
+            .map_err(anyhow::Error::msg)?;
     let likely = match precheck(&ws, args.choice.as_ref(), &args.known) {
         Ok(l) => l,
         Err(code) => return Ok(code),
@@ -317,10 +325,13 @@ pub(crate) fn save(args: SaveArgs) -> Result<ExitCode> {
             recorded_by: crate::recorded_by(),
             finished_at: None,
             inputs: &args.inputs,
+            kept_latest: args.kept_latest,
         },
         &mut p,
     )
     .map_err(anyhow::Error::msg)?;
+    // The earlier latest run's data goes, as the app's analysis does.
+    pathwarden_ui::add_data::prune_latest(&ws, &summary);
     if let Some(c) = &collected {
         c.mark_recorded();
     }

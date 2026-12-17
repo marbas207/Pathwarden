@@ -65,6 +65,8 @@
 
   // "Oct 22, 2026" (PathwardenTime.date in app.js).
   function day(text) { return window.PathwardenTime.date(text); }
+  // A Tier Zero entry with * or ? is a name pattern.
+  function isPattern(s) { return /[*?]/.test(s || ""); }
   // Bidi controls shown, not obeyed, as the server's pages show them
   // (pathwarden_core::text::is_bidi_control).
   function visible(s) {
@@ -141,11 +143,14 @@
       try { history.replaceState(null, "", location.pathname); } catch (e) {}
     }
   }
-  all("[data-rerun-path]").forEach(function (b) {
+  // Re-analyze: the latest run's kept data (`from`, by the run's ID), or
+  // the folder it read.
+  all("[data-rerun-path], [data-reanalyze-run]").forEach(function (b) {
     b.addEventListener("click", function () {
       b.disabled = true;
       var data = new FormData();
-      data.append("path", b.getAttribute("data-rerun-path"));
+      if (b.hasAttribute("data-reanalyze-run")) data.append("from", b.getAttribute("data-reanalyze-run"));
+      else data.append("path", b.getAttribute("data-rerun-path"));
       // In the environment whose settings changed.
       if (b.getAttribute("data-rerun-env")) data.append("env", b.getAttribute("data-rerun-env"));
       // A deliberate re-run after a change: no "already analyzed" warning.
@@ -228,7 +233,7 @@
     e.returnValue = "";
   });
 
-  function saving(button, section, promise, onDone) {
+  function saving(button, section, promise, onDone, inline) {
     button.disabled = true;
     status(section, "Saving…");
     return promise.then(function (r) {
@@ -237,7 +242,8 @@
       markClean(sec);
       var others = stillUnsaved(sec);
       status(section, others.length ? "Saved. Still unsaved: " + others.join(", ") + "." : "Saved.", true);
-      showSaved();
+      // A section with its own note after a save shows that instead.
+      if (!inline) showSaved();
       if (onDone) onDone(r);
     }, function (e) {
       button.disabled = false;
@@ -318,6 +324,8 @@
 
     var search = debounce(function () {
       var q = input.value.trim();
+      // Typed text the section handles itself (a Tier Zero pattern).
+      if (opts.own && opts.own(q)) { hide(); return; }
       if (!q || !searchable) { hide(); return; }
       var mine = ++seq;
       var url = source === "findings"
@@ -331,12 +339,17 @@
     function typed() {
       var v = input.value.trim();
       if (!v || !opts.onTyped) return;
-      opts.onTyped(v);
+      // false: the section keeps the text (a pattern waiting for its
+      // preview or a confirmation).
+      if (opts.onTyped(v) === false) return;
       input.value = "";
       hide();
     }
 
     input.addEventListener("input", search);
+    if (opts.onInput) input.addEventListener("input", function () { opts.onInput(input.value.trim()); });
+    this.input = input;
+    this.addButton = addTyped;
     input.addEventListener("focus", function () { if (items.length && input.value.trim()) list.hidden = false; });
     input.addEventListener("blur", function () { setTimeout(hide, 120); });
     input.addEventListener("keydown", function (e) {
@@ -371,10 +384,17 @@
         var exists = all(".chip-item", ul).some(function (li) {
           return li.getAttribute("data-value").toUpperCase() === value.toUpperCase();
         });
-        if (exists) { toast(value + " is already in the list."); return; }
-        var li = el("li", "chip-item");
+        if (exists) { toast(value + " is already in the list."); return null; }
+        var pattern = ul.id === "t0-list" && isPattern(value);
+        var li = el("li", pattern ? "chip-item chip-pattern" : "chip-item");
         li.setAttribute("data-value", value);
+        if (pattern) li.appendChild(el("span", "chip-kind", "Pattern"));
         li.appendChild(el("span", "chip-text", value));
+        if (pattern) {
+          var n = el("span", "chip-n");
+          n.setAttribute("data-pattern-n", "");
+          li.appendChild(n);
+        }
         var x = el("button", "fl-remove");
         x.type = "button";
         x.setAttribute("data-remove", "");
@@ -384,6 +404,7 @@
         ul.appendChild(li);
         bind(li);
         empty();
+        return li;
       },
       values: function () { return all(".chip-item", ul).map(function (li) { return li.getAttribute("data-value"); }); }
     };
@@ -397,22 +418,169 @@
   var t0 = document.querySelector("[data-section=tier-zero]");
   if (t0) {
     var chips = chipList($("t0-list"));
-    new Picker(t0.querySelector("[data-picker]"), {
+    var card = $("t0-preview");
+    var more = $("t0-preview-more");
+    var again = $("t0-reanalyze");
+    // The latest preview, of the text typed now.
+    var shown = null;
+    var pseq = 0;
+    // The preview being fetched: a newer one cancels it.
+    var inflight = null;
+    // Patterns added with "Add it anyway": the save says so.
+    var approved = [];
+    function hidePreview() {
+      shown = null;
+      card.hidden = true;
+      card.textContent = "";
+      card.className = "pv card";
+      more.hidden = true;
+    }
+    function preview(q) {
+      var mine = ++pseq;
+      if (inflight) inflight.abort();
+      var ctl = window.AbortController ? new AbortController() : null;
+      inflight = ctl;
+      return fetch("/api/settings/tier-zero/preview?p=" + encodeURIComponent(q), {
+        credentials: "same-origin",
+        signal: ctl ? ctl.signal : undefined
+      }).then(function (r) {
+        return r.json().then(function (j) {
+          if (!r.ok) throw new Error(j.error || "Couldn't preview the pattern.");
+          return j;
+        });
+      }).then(function (j) {
+        if (ctl && inflight === ctl) inflight = null;
+        if (mine !== pseq || picker.input.value.trim() !== q) return null;
+        j.q = q;
+        shown = j;
+        render(j);
+        return j;
+      }, function (e) {
+        // Cancelled for a newer one: nothing to say.
+        if (e && e.name === "AbortError") return null;
+        if (mine === pseq) { hidePreview(); toast(e.message); }
+        return null;
+      });
+    }
+    function line(strong, rest) {
+      var p = el("p", "pv-line");
+      p.appendChild(el("strong", null, strong));
+      if (rest) p.appendChild(document.createTextNode(" " + rest));
+      return p;
+    }
+    function render(j) {
+      card.textContent = "";
+      card.className = "pv card";
+      more.hidden = true;
+      if (!j.run) {
+        card.appendChild(el("p", "pv-line", j.text));
+      } else if (j.too_broad) {
+        // More than a tenth of the run: asked first.
+        card.className = "pv card pv-warn";
+        card.appendChild(svg("i-alert"));
+        var body = el("div");
+        body.appendChild(line(j.broad, j.broad_why + " Do you want to add it anyway?"));
+        var acts = el("div", "pv-actions");
+        var yes = el("button", "btn", "Add it anyway");
+        yes.type = "button";
+        yes.addEventListener("click", function () { addPattern(j.q, true); });
+        var no = el("button", "btn", "Cancel");
+        no.type = "button";
+        no.addEventListener("click", function () { picker.input.value = ""; setTyped(""); picker.input.focus(); });
+        acts.appendChild(yes);
+        acts.appendChild(no);
+        body.appendChild(acts);
+        card.appendChild(body);
+      } else {
+        card.appendChild(line(j.headline, j.detail));
+        if (j.samples && j.samples.length) {
+          var ul = el("ul", "pv-list");
+          j.samples.forEach(function (s) {
+            var li = el("li");
+            li.appendChild(el("span", "r-kind", s.kind));
+            var m = el("span", "r-main");
+            m.appendChild(el("span", "r-name", visible(s.name)));
+            if (s.dn) m.appendChild(el("span", "r-sub", visible(s.dn)));
+            li.appendChild(m);
+            li.appendChild(s.already ? el("span", "tag t0", "Already Tier Zero") : el("span", "pv-new", "New to Tier Zero"));
+            ul.appendChild(li);
+          });
+          card.appendChild(ul);
+        }
+        if (j.more) { more.textContent = j.more; more.hidden = false; }
+      }
+      card.hidden = false;
+    }
+    var waitPreview = debounce(function (q) { preview(q); }, 200);
+    function setTyped(q) {
+      var pattern = isPattern(q);
+      if (picker.addButton) picker.addButton.lastChild.nodeValue = pattern ? " Add pattern" : " Add";
+      if (!pattern) {
+        pseq++;
+        if (inflight) { inflight.abort(); inflight = null; }
+        hidePreview();
+        return;
+      }
+      if (shown && shown.q === q) return;
+      waitPreview(q);
+    }
+    function addPattern(q, confirmed) {
+      var go = function (j) {
+        if (!j || j.q !== q) return;
+        if (j.run && j.too_broad && !confirmed) {
+          var b = card.querySelector(".pv-actions .btn");
+          if (b) b.focus();
+          return;
+        }
+        var li = chips.add(q);
+        if (li && j.run) countChip(li, j);
+        if (li && confirmed) approved.push(q);
+        picker.input.value = "";
+        setTyped("");
+      };
+      if (shown && shown.q === q) go(shown); else preview(q).then(go);
+    }
+    var picker = new Picker(t0.querySelector("[data-picker]"), {
+      own: isPattern,
+      onInput: setTyped,
       onPick: function (r) {
         if (r.tier_zero) toast(r.name + " is already Tier Zero; adding it changes nothing, but does no harm.");
         chips.add(r.name);
       },
-      onTyped: function (v) { chips.add(v); }
+      onTyped: function (v) {
+        if (!isPattern(v)) { chips.add(v); return true; }
+        // Kept in the field until the preview says it can go in.
+        addPattern(v, false);
+        return false;
+      }
     });
+    // A pattern's chip: how many objects it matches in the latest run.
+    function countChip(li, j) {
+      var n = li.querySelector("[data-pattern-n]");
+      if (n && j && j.run) n.textContent = j.matched === 1 ? "1 object" : j.matched.toLocaleString("en-US") + " objects";
+    }
+    // The saved patterns' counts, in one request.
+    if (all(".chip-pattern", t0).length) {
+      api("GET", "/api/settings/tier-zero/counts").then(function (j) {
+        if (!j || !j.run || !j.counts) return;
+        all(".chip-pattern", t0).forEach(function (li) {
+          var n = j.counts[li.getAttribute("data-value")];
+          if (typeof n === "number") countChip(li, { run: true, matched: n });
+        });
+      }, function () {});
+    }
     var b0 = t0.querySelector("[data-save]");
     b0.addEventListener("click", function () {
       // What the page loaded: the server refuses the save if the file
       // changed since (the command line, another page).
       var items = chips.values();
-      saving(b0, t0, api("POST", "/api/settings/tier-zero", { items: items, loaded: loaded(t0) }), function (r) {
+      saving(b0, t0, api("POST", "/api/settings/tier-zero", { items: items, loaded: loaded(t0), confirm: approved }), function (r) {
         // As the file now holds it: what the next save compares with.
         if (r && r.loaded) t0.setAttribute("data-loaded", JSON.stringify(r.loaded));
-      });
+        // The latest run still has the earlier Tier Zero: re-analyze it.
+        if (again) again.hidden = false;
+        else showSaved();
+      }, true);
     });
   }
 

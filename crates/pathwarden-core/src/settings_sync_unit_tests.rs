@@ -150,7 +150,7 @@ fn a_push_never_writes_over_a_newer_settings_file() {
     };
     let r = read_all(&place).unwrap();
     assert!(r.status.unreadable.is_none());
-    let newer = "format = 2\ntier_zero = [\"C\"]\n";
+    let newer = "format = 3\ntier_zero = [\"C\"]\n";
     std::fs::write(&repo, newer).unwrap();
     for forced in [true, false] {
         let e = push_local(
@@ -204,7 +204,7 @@ fn a_push_never_writes_over_a_newer_settings_file() {
 #[test]
 fn newer_formats_are_not_applied() {
     // The repository's settings of a newer format: refused, whole.
-    let e = repo_side("format = 2\ntier_zero = [\"A\"]\n").unwrap_err();
+    let e = repo_side("format = 3\ntier_zero = [\"A\"]\n").unwrap_err();
     assert_eq!(format!("{e:#}"), NEWER_SETTINGS_WORDS);
     // Not damaged: `--keep-local` never replaces it.
     assert!(!damaged(&e));
@@ -263,5 +263,42 @@ fn repository_files_have_limits() {
     assert!(
         notes.iter().any(|n| n.contains("never shared")),
         "{notes:?}"
+    );
+}
+
+/// A Tier Zero pattern merges as any other entry: by its text, in lower
+/// case, named as a pattern, and the file it lands in is written as
+/// format 2.
+#[test]
+fn tier_zero_patterns_merge_as_entries() {
+    let v = side("tier_zero = [\"T0-*\", \"APP01$\"]\n")
+        .table
+        .get("tier_zero")
+        .cloned()
+        .unwrap();
+    let e = merge::entries("tier_zero", Some(&v)).unwrap();
+    let ent = e.get("t0-*").expect("the pattern's entry");
+    assert_eq!(
+        merge::change("tier_zero", "t0-*", None, Some(ent)),
+        "Pattern T0-* added to Tier Zero"
+    );
+    assert_eq!(
+        merge::change("tier_zero", "app01$", None, e.get("app01$")),
+        "APP01$ added to Tier Zero"
+    );
+    let mut doc = ConfigDoc::parse("tier_zero = [\"APP01$\"]\n").unwrap();
+    let from = ConfigDoc::parse("tier_zero = [\"APP01$\", \"T0-*\"]\n").unwrap();
+    merge::apply(
+        doc.doc_mut(),
+        "tier_zero",
+        &["t0-*".to_string()],
+        from.doc(),
+    )
+    .unwrap();
+    let text = doc.text();
+    assert!(text.starts_with("format = 2\n"), "{text}");
+    assert_eq!(
+        crate::config::Config::parse(&text).unwrap().tier_zero,
+        ["APP01$", "T0-*"]
     );
 }

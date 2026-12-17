@@ -101,7 +101,8 @@ fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
 /// The slice to save with a finished run (gzipped JSON); `None` if it can't
 /// be built.
 pub fn slice_bytes(a: &Analysis) -> Option<Vec<u8>> {
-    let slice = Slice::build(&a.graph, &a.stats.trusts, &a.findings);
+    let slice = Slice::build(&a.graph, &a.stats.trusts, &a.findings)
+        .with_patterns(&a.stats.tier_zero_patterns);
     let mut enc = GzEncoder::new(Vec::new(), Compression::new(6));
     serde_json::to_writer(&mut enc, &slice).ok()?;
     enc.finish().ok()

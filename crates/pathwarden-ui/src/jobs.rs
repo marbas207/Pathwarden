@@ -274,6 +274,9 @@ pub struct JobSpec {
     /// anyway"), kept for when the analysis is started again after
     /// [`JobStatus::Ask`].
     pub force: bool,
+    /// Analyzed again from a run's latest data ([`RunSummary::kept_latest`]):
+    /// that folder, which stays the latest run's.
+    pub kept_latest: Option<String>,
 }
 
 impl JobSpec {
@@ -782,6 +785,11 @@ fn analyze_checked(
         .map(|d| d.as_millis() as i64)
         .unwrap_or_default();
     let mut progress = JobProgress::new(jobs, &spec.id);
+    // What it reads in `collections\` is kept while it reads it, from any
+    // process's prune.
+    // A prune may have taken a folder before the marker was written: then
+    // it says so, and nothing is analyzed.
+    let _reading = crate::add_data::InUse::mark_checked(&ws.collections_dir(), &spec.inputs)?;
     // Analyzed first with the settings of the environment it most likely
     // goes to: the one chosen, else the current one (a new one starts
     // with the defaults).
@@ -890,7 +898,15 @@ fn analyze_checked(
         .is_none()
         .then(|| pathwarden_core::diagnostics::collected_timings(&spec.inputs))
         .flatten();
-    save_analysis(
+    // The data stays until a newer run of the environment arrives, so the
+    // run can be analyzed again with new settings.
+    let Kept {
+        inputs,
+        kept_latest,
+        guard: _moved,
+        lock,
+    } = keep_latest(&ws, spec);
+    let saved = save_analysis(
         &ws,
         &config,
         ev,
@@ -909,14 +925,113 @@ fn analyze_checked(
             started_ms,
             recorded_by: pathwarden_core::record::by::UI,
             finished_at: None,
-            inputs: &spec.inputs,
+            inputs: &inputs,
+            kept_latest: kept_latest.clone(),
         },
         &mut progress,
-    )?;
+    );
+    let saved = match saved {
+        Ok(s) => s,
+        Err(e) => {
+            // Nothing refers to it: deleted as the upload would have been.
+            if let Some(dir) = kept_latest.filter(|_| inputs != spec.inputs) {
+                crate::add_data::discard_moved(std::path::Path::new(&dir));
+            }
+            return Err(e);
+        }
+    };
     if let Some(c) = &collected {
         c.mark_recorded();
     }
+    // A move holds the lock until its run is saved, and prunes with it.
+    match &lock {
+        Some(l) => crate::add_data::prune_latest_locked(&ws, &saved, l),
+        None => crate::add_data::prune_latest(&ws, &saved),
+    };
     Ok(None)
+}
+
+/// Where `spec`'s data is kept as the latest run's
+/// ([`RunSummary::kept_latest`]), the inputs as they are then, and what
+/// keeps the folder from a prune while the run is saved. An upload or a
+/// collection whose files are all in its own folder (nothing added from
+/// elsewhere) is moved to the workspace's `collections` folder and marked
+/// as moved there ([`crate::add_data::mark_moved`]); a run's latest data
+/// analyzed again stays the folder it was. A folder already in
+/// `collections` is never adopted otherwise (a typed path to a collection
+/// kept for good stays the user's). Not for the demo, nor for a
+/// collection the user chose to keep.
+fn keep_latest(ws: &Workspace, spec: &JobSpec) -> Kept {
+    let unchanged = || Kept {
+        inputs: spec.inputs.clone(),
+        kept_latest: None,
+        guard: crate::add_data::InUse::default(),
+        lock: None,
+    };
+    if spec.demo || spec.collection.as_ref().is_some_and(|c| c.kept.is_some()) {
+        return unchanged();
+    }
+    let collections = ws.collections_dir();
+    // A run's latest data analyzed again ("Re-analyze with current settings").
+    if let (Some(k), [one]) = (&spec.kept_latest, spec.inputs.as_slice()) {
+        if std::path::Path::new(k) == one.as_path()
+            && one.parent() == Some(collections.as_path())
+            && crate::add_data::moved_here(one)
+        {
+            return Kept {
+                kept_latest: Some(k.clone()),
+                ..unchanged()
+            };
+        }
+    }
+    let Some(scratch) = &spec.scratch else {
+        return unchanged();
+    };
+    if spec.also_scratch.is_some()
+        || spec.inputs.is_empty()
+        || !spec.inputs.iter().all(|p| p.starts_with(scratch))
+    {
+        return unchanged();
+    }
+    let dest = collections.join(&spec.id);
+    if std::fs::create_dir_all(&collections).is_err() || dest.exists() {
+        return unchanged();
+    }
+    // From the move until the run that refers to it is saved, no prune
+    // in any process reads the runs ([`crate::add_data::PruneLock`]); it
+    // is marked in use too, before it is there.
+    let lock = crate::add_data::PruneLock::wait(&collections);
+    let mut guard = crate::add_data::InUse::default();
+    guard.add(&dest);
+    if std::fs::rename(scratch, &dest).is_err() {
+        return unchanged();
+    }
+    // Without the mark it is never deleted: left, not lost.
+    let _ = crate::add_data::mark_moved(&dest);
+    let inputs = spec
+        .inputs
+        .iter()
+        .map(|p| match p.strip_prefix(scratch) {
+            Ok(rel) => dest.join(rel),
+            Err(_) => p.clone(),
+        })
+        .collect();
+    Kept {
+        inputs,
+        kept_latest: Some(dest.display().to_string()),
+        guard,
+        lock,
+    }
+}
+
+/// What [`keep_latest`] decided: the inputs as they are now, the folder kept
+/// as the latest run's, its in-use marker and, after a move, the prune
+/// lock, both held until the run is saved.
+struct Kept {
+    inputs: Vec<PathBuf>,
+    kept_latest: Option<String>,
+    guard: crate::add_data::InUse,
+    lock: Option<crate::add_data::PruneLock>,
 }
 
 /// Notes the job's log (this thread's) as of run `id`, for that run's
@@ -950,6 +1065,9 @@ pub struct SaveRun<'a> {
     /// [`crate::evidence_ui::INPUTS_FILE`] for its evidence packs; empty for
     /// none.
     pub inputs: &'a [std::path::PathBuf],
+    /// Where the data is kept as the latest run's
+    /// ([`RunSummary::kept_latest`]).
+    pub kept_latest: Option<String>,
 }
 
 /// Saves an evaluated analysis as a run of the environment `ws` is scoped
@@ -996,6 +1114,7 @@ pub fn save_analysis<P: RecordProgress>(
     let html = analysis.report_html_lists(finished, &earlier, &lists, &mut p);
     let mut summary = RunSummary::new(run.id, finished, run.source, run.demo, &analysis);
     summary.collection = run.collection;
+    summary.kept_latest = run.kept_latest;
     summary.history = history;
     summary.environment = (!ws.is_default_env()).then(|| ws.env_id().to_string());
     summary.assigned = Some(run.how.as_str().to_string());
@@ -1305,6 +1424,73 @@ pub(super) mod tests {
         }
     }
 
+    /// The latest data is only ever a folder the job moved in itself, or
+    /// a run's latest data analyzed again: a folder already in
+    /// `collections` (a typed path to a collection kept for good) is never
+    /// adopted, so never pruned.
+    #[test]
+    fn only_a_folder_moved_in_is_kept_as_the_latest_runs() {
+        let root =
+            std::env::temp_dir().join(format!("pathwarden-keep-latest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = Workspace::open(&root).unwrap();
+        let k = ws.collections_dir().join("20261105-100000-aaaaaa");
+        std::fs::create_dir_all(&k).unwrap();
+        std::fs::write(k.join("a.json"), "{}").unwrap();
+        let mut spec = JobSpec {
+            id: "20261105-100100-bbbbbb".into(),
+            inputs: vec![k.clone()],
+            scratch: None,
+            also_scratch: None,
+            source: "x".into(),
+            demo: false,
+            env: None,
+            new_env: None,
+            env_auto: false,
+            label: None,
+            collection: None,
+            timings: None,
+            force: true,
+            kept_latest: None,
+        };
+        assert_eq!(keep_latest(&ws, &spec).kept_latest, None, "a typed path");
+        spec.kept_latest = Some(k.display().to_string());
+        assert_eq!(
+            keep_latest(&ws, &spec).kept_latest,
+            None,
+            "not moved in by Pathwarden"
+        );
+        crate::add_data::mark_moved(&k).unwrap();
+        assert_eq!(
+            keep_latest(&ws, &spec).kept_latest,
+            Some(k.display().to_string()),
+            "a run's latest data, analyzed again"
+        );
+        // An upload: moved in, marked, and kept from prunes while saved.
+        let up = ws.uploads_dir().join(&spec.id);
+        std::fs::create_dir_all(up.join("0")).unwrap();
+        std::fs::write(up.join("0").join("a.json"), "{}").unwrap();
+        spec.inputs = vec![up.join("0").join("a.json")];
+        spec.scratch = Some(up.clone());
+        spec.kept_latest = None;
+        let Kept {
+            inputs,
+            kept_latest: kept,
+            guard,
+            lock,
+        } = keep_latest(&ws, &spec);
+        assert!(lock.is_some(), "a move holds the prune lock");
+        drop(lock);
+        let dest = ws.collections_dir().join(&spec.id);
+        assert_eq!(kept, Some(dest.display().to_string()));
+        assert_eq!(inputs, [dest.join("0").join("a.json")]);
+        assert!(!up.exists() && crate::add_data::moved_here(&dest));
+        assert!(crate::add_data::in_use(&dest));
+        drop(guard);
+        assert!(!crate::add_data::in_use(&dest));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Runs `spec` as the server does and waits for it to stop.
     fn run(jobs: &Arc<Jobs>, ws: &Workspace, spec: JobSpec) -> JobStatus {
         let id = spec.id.clone();
@@ -1355,6 +1541,7 @@ pub(super) mod tests {
             collection: None,
             timings: None,
             force: false,
+            kept_latest: None,
         };
         // Meanwhile two environments came to list ESSOS.LOCAL.
         let r = root.clone();

@@ -197,6 +197,66 @@ fn extra_tier_zero_from_config() {
 }
 
 #[test]
+fn tier_zero_patterns_from_config() {
+    // `SRV*` names SRV01; `SVC_*` names two users; `*,OU=NOWHERE,*` and
+    // `NOBODY-?` match nothing.
+    let extra: Vec<String> = [
+        "srv*",
+        "SVC_*",
+        "*,OU=NOWHERE,*",
+        "NOBODY-?",
+        "BOB@CONTOSO.LOCAL",
+    ]
+    .map(String::from)
+    .to_vec();
+    let opts = LoadOptions {
+        extra_tier_zero: extra.clone(),
+        ..Default::default()
+    };
+    let (g, _) = load(&[fixture_dir()], &opts).unwrap();
+    for name in [
+        "SRV01.CONTOSO.LOCAL",
+        "SVC_SQL@CONTOSO.LOCAL",
+        "SVC_SYNC@CONTOSO.LOCAL",
+    ] {
+        let n = g.node(node(&g, name));
+        assert!(n.tier_zero, "{name}");
+    }
+    let srv = g.node(node(&g, "SRV01.CONTOSO.LOCAL"));
+    assert_eq!(
+        srv.tier_zero_reason.as_deref(),
+        Some("Matches the Tier Zero pattern SRV*")
+    );
+    // An exact entry keeps its reason; others aren't touched.
+    let bob = g.node(node(&g, "BOB@CONTOSO.LOCAL"));
+    assert_eq!(
+        bob.tier_zero_reason.as_deref(),
+        Some("Configured as Tier Zero")
+    );
+    assert!(!g.node(node(&g, "WS01.CONTOSO.LOCAL")).tier_zero);
+    // A built-in object a pattern matches keeps its built-in reason.
+    let (g2, _) = load(
+        &[fixture_dir()],
+        &LoadOptions {
+            extra_tier_zero: vec!["DC*".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        g2.node(node(&g2, "DC01.CONTOSO.LOCAL"))
+            .tier_zero_reason
+            .as_deref(),
+        Some("Domain controller")
+    );
+    // The patterns that match nothing are reported as unmatched entries are.
+    assert_eq!(
+        pathwarden_core::tierzero::unmatched(&g, &extra),
+        ["*,OU=NOWHERE,*", "NOBODY-?"]
+    );
+}
+
+#[test]
 fn ingests_zip_archives() {
     use std::io::Write;
     let dir = std::env::temp_dir().join(format!("pathwarden-zip-{}", std::process::id()));

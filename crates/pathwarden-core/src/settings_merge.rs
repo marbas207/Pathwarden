@@ -140,7 +140,18 @@ pub(super) fn entries(key: &str, v: Option<&Value>) -> Option<Entries> {
         Some(())
     };
     match key {
-        "tier_zero" | "settings_folders" => {
+        // A pattern is a string like any other entry; its label says
+        // what it is ("Pattern T0-* added to Tier Zero").
+        "tier_zero" => {
+            strings(&mut out, key, "", v, &|s| {
+                if crate::object_index::is_pattern(s) {
+                    format!("Pattern {s}")
+                } else {
+                    s.to_string()
+                }
+            })?;
+        }
+        "settings_folders" => {
             strings(&mut out, key, "", v, &|s| s.to_string())?;
         }
         "management_planes" => {

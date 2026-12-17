@@ -492,6 +492,7 @@ async fn one_action_runs_at_a_time_and_cancel_stops_it() {
         collection: None,
         timings: None,
         force: false,
+        kept_latest: None,
     };
     assert!(a.state.jobs.try_begin(&spec));
     let (s, v) = a

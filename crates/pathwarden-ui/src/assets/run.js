@@ -49,6 +49,45 @@
     frame.contentWindow.postMessage(m, "*");
   }
 
+  // ------------------------------------- Re-analyze with current settings
+  // The run's kept data analyzed again as a new run (POST /api/analyze with
+  // `from`, as Settings does), then the analysis's progress.
+  var reanalyzing = false;
+  function reanalyze(button) {
+    if (reanalyzing) return;
+    reanalyzing = true;
+    if (button) button.disabled = true;
+    var data = new FormData();
+    data.append("from", run);
+    // Asked for: never "already analyzed".
+    data.append("force", "1");
+    fetch("/api/analyze", { method: "POST", body: data, credentials: "same-origin" })
+      .then(function (r) {
+        return r.text().then(function (t) {
+          var j = {};
+          try { j = JSON.parse(t); } catch (e) {}
+          if (r.status !== 202) throw new Error(j.error || "Couldn't start the analysis.");
+          location.href = "/analyze?job=" + encodeURIComponent(j.job);
+        });
+      })
+      .catch(function (e) {
+        reanalyzing = false;
+        if (button) button.disabled = false;
+        // Said in the page's own Run details, shown for it if need be.
+        var why = document.querySelector(".rd-again-why");
+        if (why) {
+          why.textContent = e.message;
+          var below = why.closest("[hidden]");
+          if (below) below.hidden = false;
+          why.scrollIntoView({ block: "center" });
+        }
+      });
+  }
+  document.addEventListener("click", function (e) {
+    var b = e.target.closest && e.target.closest("[data-reanalyze-run]");
+    if (b && b.getAttribute("data-reanalyze-run") === run) reanalyze(b);
+  });
+
   // ------------------------------------------------- height and scrolling
   var MIN = 320, MAX = 2000000;
   // The app's own bar that stays at the top while scrolling (the rail's
@@ -360,6 +399,9 @@
       } else if (m.action === "collect") {
         // The domains the run left out, ticked on the Collect page.
         location.href = "/runs/" + encodeURIComponent(run) + "/collect";
+      } else if (m.action === "reanalyze") {
+        // Re-analyze with current settings: the run's kept data, again.
+        reanalyze(null);
       } else if (m.action === "add-data") {
         // Add other data: Analyze, with the run's kept collection.
         location.href = "/analyze?from=" + encodeURIComponent(run);

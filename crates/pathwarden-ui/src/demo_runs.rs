@@ -144,6 +144,7 @@ fn record_in<P: RecordProgress>(
                 recorded_by: pathwarden_core::record::by::UI,
                 finished_at: Some(at),
                 inputs: &[],
+                kept_latest: None,
             },
             progress,
         )?;

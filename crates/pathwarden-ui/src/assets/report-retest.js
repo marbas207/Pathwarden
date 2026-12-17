@@ -47,7 +47,7 @@
   // put in: the section carrying the nonce this frame's address was given
   // (`rd`); the nonce is taken off the panel once read, and the page
   // checks it.
-  var RUN_ACTIONS = { remove: true, performance: true, settings: true, "settings-folders": true, schedule: true, history: true, "sign-in": true, collect: true, "add-data": true, mappings: true };
+  var RUN_ACTIONS = { remove: true, performance: true, settings: true, "settings-folders": true, schedule: true, history: true, "sign-in": true, collect: true, "add-data": true, reanalyze: true, mappings: true };
   var runPanel = null, runTab = null, runNonce = "";
   (function () {
     var m = /[?&]rd=([0-9a-f]{32})(?:&|$)/.exec(location.search);

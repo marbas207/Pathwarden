@@ -1940,3 +1940,290 @@ async fn add_starts_from_what_should_happen() {
         assert!(!page.contains(r#"id="add-picked""#), "{uri}");
     }
 }
+
+impl App {
+    /// Starts an analysis from a form of `(name, text)` fields and
+    /// `(file name, bytes)` uploads, and waits for its run.
+    async fn analyze_form(&self, fields: &[(&str, &str)], files: &[(String, Vec<u8>)]) -> String {
+        let boundary = "cfgTestBoundary";
+        let mut body: Vec<u8> = Vec::new();
+        for (k, v) in fields {
+            body.extend(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n"
+                )
+                .as_bytes(),
+            );
+        }
+        for (name, bytes) in files {
+            body.extend(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"{name}\"\r\nContent-Type: application/json\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend(bytes);
+            body.extend(b"\r\n");
+        }
+        body.extend(format!("--{boundary}--\r\n").as_bytes());
+        let req = self
+            .request(Method::POST, "/api/analyze")
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .header(header::ORIGIN, format!("http://{HOST}"))
+            .body(Body::from(body))
+            .unwrap();
+        let (s, _, b) = self.send(req).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+        let job = serde_json::from_str::<Value>(&b).unwrap()["job"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        for _ in 0..600 {
+            let (_, body) = self.get(&format!("/api/jobs/{job}")).await;
+            let v: Value = serde_json::from_str(&body).unwrap();
+            if v["status"] == "done" {
+                return v["run"].as_str().unwrap().to_string();
+            }
+            assert_ne!(v["status"], "failed", "{v}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("analysis did not finish");
+    }
+
+    /// A run's page and its report: Run details is in one of them.
+    async fn details(&self, id: &str) -> String {
+        let (_, page) = self.get(&format!("/runs/{id}")).await;
+        let (_, report) = self.get(&format!("/runs/{id}/report?embed=1")).await;
+        format!("{page}{report}")
+    }
+
+    async fn preview(&self, p: &str) -> (StatusCode, Value) {
+        let (s, b) = self
+            .get(&format!(
+                "/api/settings/tier-zero/preview?p={}",
+                p.replace('*', "%2A")
+                    .replace('?', "%3F")
+                    .replace('@', "%40")
+            ))
+            .await;
+        (s, serde_json::from_str(&b).unwrap_or(Value::Null))
+    }
+}
+
+/// The forest fixture's files, as uploads.
+fn forest_uploads() -> Vec<(String, Vec<u8>)> {
+    let mut out: Vec<(String, Vec<u8>)> = std::fs::read_dir(testdata("forest"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .map(|p| {
+            (
+                p.file_name().unwrap().to_string_lossy().into_owned(),
+                std::fs::read(&p).unwrap(),
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[tokio::test]
+async fn tier_zero_patterns_are_previewed_and_saved() {
+    let a = app("t0-patterns");
+    // No run yet: one sentence, and the pattern can still be added.
+    let (s, v) = a.preview("T0-*").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["run"], false);
+    assert_eq!(v["text"], pathwarden_core::tierzero::NO_RUN_TO_PREVIEW);
+    // Not a pattern.
+    let (s, v) = a.preview("JDOE@CONTOSO.LOCAL").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+
+    a.analyze(testdata("forest")).await;
+    // Two service accounts, neither Tier Zero yet.
+    let (_, v) = a.preview("svc_*").await;
+    assert_eq!(
+        (v["run"].clone(), v["matched"].clone(), v["already"].clone()),
+        (json!(true), json!(2), json!(0)),
+        "{v}"
+    );
+    assert_eq!(
+        v["headline"],
+        "This pattern matches 2 objects in the latest run."
+    );
+    assert_eq!(
+        v["detail"],
+        "Neither of them is Tier Zero yet, so it adds both."
+    );
+    let objects = v["objects"].as_u64().unwrap();
+    assert_eq!(v["too_broad"], 2 * 10 > objects, "{v}");
+    let names: Vec<&str> = v["samples"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["SVC_SQL@CONTOSO.LOCAL", "SVC_SYNC@CONTOSO.LOCAL"]);
+    // Built-in ones are already Tier Zero, and listed after the new ones.
+    let (_, v) = a.preview("*ADMIN*@*").await;
+    let already = v["already"].as_u64().unwrap();
+    assert!(
+        already >= 1 && already < v["matched"].as_u64().unwrap(),
+        "{v}"
+    );
+    let flags: Vec<bool> = v["samples"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["already"].as_bool().unwrap())
+        .collect();
+    assert!(flags.windows(2).all(|w| w[0] <= w[1]), "{flags:?}");
+    // Nothing yet.
+    let (_, v) = a.preview("T0-*").await;
+    assert_eq!(v["matched"], 0);
+    assert_eq!(
+        v["headline"],
+        "This pattern matches nothing in the latest run yet."
+    );
+    // Everything: more than a tenth, asked first.
+    let (_, v) = a.preview("*").await;
+    assert_eq!(v["too_broad"], true);
+    assert_eq!(
+        v["broad"],
+        format!(
+            "This pattern matches {} of the {objects} objects in the latest run.",
+            v["matched"]
+        )
+    );
+    assert_eq!(v["samples"].as_array().unwrap().len(), 20);
+
+    // More than a tenth, saved without "Add it anyway": refused, in a
+    // sentence; with it, saved.
+    let t0 = a.loaded("tier-zero").await;
+    let (s, v) = a
+        .json(
+            Method::POST,
+            "/api/settings/tier-zero",
+            json!({"items": ["*"], "loaded": t0}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(
+        v["error"],
+        "* matches more than a tenth of the latest run's objects, so it needs a confirmation. \
+         Type it again and choose Add it anyway."
+    );
+    assert!(a.config().is_none_or(|t| !t.contains("\"*\"")));
+    let (s, v) = a
+        .json(
+            Method::POST,
+            "/api/settings/tier-zero",
+            json!({"items": ["*"], "loaded": t0, "confirm": ["*"]}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    // Saved: the file is format 2, the chip says it is a pattern, and the
+    // box offers to analyze the latest run again.
+    let t0 = a.loaded("tier-zero").await;
+    let (s, v) = a
+        .json(
+            Method::POST,
+            "/api/settings/tier-zero",
+            json!({"items": ["SVC_*"], "loaded": t0}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let text = a.config().unwrap();
+    assert!(text.starts_with("format = 2\n"), "{text}");
+    // The chips' counts, in one request.
+    let (s, body) = a.get("/api/settings/tier-zero/counts").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        json!({"run": true, "counts": {"SVC_*": 2}})
+    );
+    let (_, page) = a.get("/settings").await;
+    assert!(page.contains(r#"<li class="chip-item chip-pattern" data-value="SVC_*"><span class="chip-kind">Pattern</span><span class="chip-text">SVC_*</span>"#), "chip");
+    assert!(page.contains("Search for an object, or type a pattern like T0-*"));
+    assert!(page
+        .contains("Add the objects or name patterns your organization also treats as Tier Zero."));
+    assert!(page.contains(r#"<div class="reanalyze" id="t0-reanalyze" hidden role="status">"#));
+    assert!(page.contains("Your latest run still uses the earlier Tier Zero."));
+    // Analyzed from a folder that is still there: analyzed from it again.
+    assert!(page.contains("data-rerun-path="), "the latest run's folder");
+    assert!(page.contains("Re-analyze with current settings"));
+    // The other additions count as Tier Zero already.
+    let (_, v) = a.preview("SVC_S*").await;
+    assert_eq!(
+        (v["matched"].clone(), v["already"].clone()),
+        (json!(2), json!(2)),
+        "{v}"
+    );
+    // Taken off again: back to format 1.
+    let t0 = a.loaded("tier-zero").await;
+    a.json(
+        Method::POST,
+        "/api/settings/tier-zero",
+        json!({"items": ["BOB@CONTOSO.LOCAL"], "loaded": t0}),
+    )
+    .await;
+    assert!(!a.config().unwrap().contains("format ="));
+}
+
+#[tokio::test]
+async fn the_latest_runs_upload_is_kept_for_a_re_analysis() {
+    let a = app("keep-latest");
+    let env = [("env", "default"), ("force", "1")];
+    let first = a.analyze_form(&env, &forest_uploads()).await;
+    let ws = a.state.ws();
+    let s1 = ws.summary(&first).unwrap();
+    let kept = PathBuf::from(
+        s1.kept_latest
+            .clone()
+            .expect("the latest run's upload is kept"),
+    );
+    assert_eq!(kept, ws.collections_dir().join(&first));
+    assert!(kept.is_dir());
+    assert!(!ws.uploads_dir().join(&first).exists(), "moved, not copied");
+    // Settings offers to analyze it again, by the run's ID.
+    let (_, page) = a.get("/settings").await;
+    assert!(
+        page.contains(&format!(r#"data-reanalyze-run="{first}""#)),
+        "settings"
+    );
+    // So does its Run details (the report's tab, or the page's own copy).
+    let d = a.details(&first).await;
+    assert!(
+        d.contains(r#"data-pw-run="reanalyze""#)
+            || d.contains(&format!(r#"data-reanalyze-run="{first}""#)),
+        "run details"
+    );
+    assert!(d.contains("Re-analyze with current settings"));
+
+    // Re-analyze with current settings: the same data, as a new run, which
+    // is now the latest and keeps reading it.
+    let again = a
+        .analyze_form(&[("env", "default"), ("force", "1"), ("from", &first)], &[])
+        .await;
+    assert_ne!(again, first);
+    let s2 = ws.summary(&again).unwrap();
+    assert_eq!(s2.kept_latest.as_deref(), s1.kept_latest.as_deref());
+    assert!(kept.is_dir(), "still the latest run's");
+
+    // A newer upload: the earlier data goes, and its runs say why.
+    let third = a.analyze_form(&env, &forest_uploads()).await;
+    let s3 = ws.summary(&third).unwrap();
+    assert!(PathBuf::from(s3.kept_latest.unwrap()).is_dir());
+    assert!(!kept.exists(), "the earlier latest run's data is deleted");
+    let d = a.details(&first).await;
+    assert!(
+        d.contains("Pathwarden keeps only the latest run&#39;s collection")
+            || d.contains("Pathwarden keeps only the latest run's collection"),
+        "replaced line"
+    );
+    assert!(!d.contains(r#"data-pw-run="reanalyze""#));
+    assert!(!d.contains(&format!(r#"data-reanalyze-run="{first}""#)));
+}

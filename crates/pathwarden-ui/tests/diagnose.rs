@@ -123,6 +123,7 @@ fn save_run(ws: &Workspace, input: &Path, t: Option<CollectionTimings>) -> Strin
         }),
         timings: t,
         force: true,
+        kept_latest: None,
     };
     assert!(jobs.try_begin(&spec));
     jobs::spawn(jobs.clone(), ws.clone(), spec, false, true);

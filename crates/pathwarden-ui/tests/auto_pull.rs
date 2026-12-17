@@ -478,6 +478,7 @@ async fn a_pull_tells_the_pages_it_changes_and_refuses_stale_saves() {
         collection: None,
         timings: None,
         force: false,
+        kept_latest: None,
     };
     assert!(a.state.jobs.try_begin(&spec));
     assert_eq!(

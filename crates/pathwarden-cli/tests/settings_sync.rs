@@ -485,7 +485,7 @@ fn newer_shared_settings_are_never_replaced() {
 
     // Then the settings file itself.
     commit_to(&remote, &root, "settings/pathwarden.toml", |t| {
-        format!("format = 2\n{t}")
+        format!("format = 3\n{t}")
     });
     let before = at_tip(&remote, "settings/pathwarden.toml");
     let b = Machine::new(&root, "b", &remote, r"NORTH\arya.stark", "SECOPS-WS02");
