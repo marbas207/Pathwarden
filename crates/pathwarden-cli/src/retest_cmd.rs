@@ -420,7 +420,7 @@ pub enum RetestAction {
     /// Retest one finding of a saved run, as the run page's Retest button
     /// does: read its objects and the computers on its path again.
     #[command(
-        after_help = "Exit status: 0 fixed, 1 still open, 2 error, 3 can't tell.\n\nComputers on the finding's path are read over SMB (port 445) and RPC: as the current Windows account (Windows only, local administrator there), or with --user, whose password comes from PATHWARDEN_COLLECT_PASSWORD or a prompt."
+        after_help = "Exit status: 0 fixed, 1 still open, 2 error, 3 can't tell (a domain it needs wasn't read, among others).\n\nSeveral domains:\n  A finding's objects may be in several domains, across a trust or a forest trust. Each domain is read from its own domain controller: the one --server DOMAIN=HOST names, else the one a retest last read it from (or the collection named), else one found in DNS by its full name. Every domain is signed in to as --user (or the current Windows account), unless --domain-user DOMAIN=USER gives another account for it, whose password comes from PATHWARDEN_COLLECT_PASSWORD_<DOMAIN> (the domain in upper case, dots and dashes as underscores) or a prompt. The finding is fixed only when every domain it needs was read. --domain reads just one of its domains.\n\nComputers on the finding's path are read over SMB (port 445) and RPC: as the current Windows account (Windows only, local administrator there), or with --user, whose password comes from PATHWARDEN_COLLECT_PASSWORD or a prompt."
     )]
     Targeted(TargetedArgs),
 }
@@ -441,18 +441,28 @@ pub struct TargetedArgs {
     pub run: Option<String>,
     #[command(flatten)]
     pub env: crate::history_cmd::Env,
-    /// The domain to read from (default: the finding's).
+    /// Read only this one of the finding's domains (default: every domain
+    /// its objects are in, each from its own domain controller).
     #[arg(long, short, value_name = "DOMAIN")]
     pub domain: Option<String>,
-    /// The domain controller to query, preferably its FQDN.
-    #[arg(long, short = 's', value_name = "HOST")]
-    pub server: Option<String>,
+    /// The domain controller to query, preferably its FQDN (default: the
+    /// one a retest last read the domain from, else one found in DNS).
+    /// DOMAIN=HOST names one domain's; give it once per domain. A plain
+    /// HOST is for a finding in one domain (or the --domain one).
+    #[arg(long, short = 's', value_name = "[DOMAIN=]HOST")]
+    pub server: Vec<String>,
     /// The account to sign in as; the password comes from
     /// PATHWARDEN_COLLECT_PASSWORD, else it is prompted for, as with
     /// collect. Without it, the current Windows account, which reads the
-    /// computers on the path too.
+    /// computers on the path too. A name without a domain is the run's
+    /// own domain's.
     #[arg(long, short = 'u', value_name = "USER")]
     pub user: Option<String>,
+    /// Another account for one domain, DOMAIN=USER; give it once per
+    /// domain. Its password comes from PATHWARDEN_COLLECT_PASSWORD_<DOMAIN>
+    /// (upper case, dots and dashes as underscores), else a prompt.
+    #[arg(long, value_name = "DOMAIN=USER")]
+    pub domain_user: Vec<String>,
     /// Use LDAPS (port 636; needed with --user).
     #[arg(long)]
     pub ldaps: bool,
@@ -546,17 +556,78 @@ pub fn targeted_with(
     let dir = ws.run_dir(&run.id).context("the run's folder is missing")?;
     // This retest's log goes in the run's diagnostics, as from the app.
     pathwarden_core::logs::note_run_current(&run.id);
-    // As the dialog: a run from the history never picks where this computer
-    // signs in, so its domain is given.
-    let domain = match (&args.domain, run.shared.is_some()) {
-        (Some(d), _) => d.clone(),
-        (None, false) => finding
-            .domain
-            .clone()
-            .unwrap_or_default()
-            .to_ascii_lowercase(),
-        (None, true) => bail!("this run is from the repository: give the domain (--domain)"),
+    let env_ws = ws.for_run(&run);
+    let from_history = run.shared.is_some();
+    let home = retest_ui::home_domain(&run);
+    // The finding's domains, as the retest reads them.
+    let domains: Vec<String> = retest_ui::slice(&dir)
+        .and_then(|sl| {
+            sl.finding(&finding.fingerprint)
+                .filter(|sf| sf.targetable())
+                .map(|sf| {
+                    retest_ui::ordered_domains(&sl, sf, home.as_deref())
+                        .into_iter()
+                        .map(|g| g.domain)
+                        .collect()
+                })
+        })
+        .unwrap_or_default();
+    let clean = |d: &str| d.trim().trim_end_matches('.').to_ascii_lowercase();
+    let only = args.domain.as_deref().map(clean).unwrap_or_default();
+    let (plain, named) = parse_domain_servers(&args.server)?;
+    let users = parse_domain_users(&args.domain_user)?;
+    // The domains read: the --domain one, or every one of the finding's.
+    let read: Vec<String> = if only.is_empty() {
+        domains.clone()
+    } else {
+        vec![only.clone()]
     };
+    // Each domain's domain controller: named, else (unless a plain HOST is
+    // for it) the one a retest last read it from or the collection named.
+    let defaults = retest_ui::default_servers(&env_ws, &run);
+    let mut rows: Vec<retest_ui::DomainForm> = Vec::new();
+    for (d, _) in named.iter().chain(users.iter()) {
+        if !read.contains(d) && !domains.is_empty() {
+            bail!(
+                "{} has no objects in {d}{}; its {}: {}",
+                finding.fingerprint,
+                if only.is_empty() {
+                    ""
+                } else {
+                    " or it isn't the --domain one"
+                },
+                if domains.len() == 1 {
+                    "domain is"
+                } else {
+                    "domains are"
+                },
+                domains.join(", ")
+            );
+        }
+    }
+    for d in &read {
+        let server = named.get(d).cloned().or_else(|| {
+            if plain.is_some() && read.len() == 1 {
+                None
+            } else {
+                defaults.get(d).cloned()
+            }
+        });
+        let user = users.get(d).cloned().unwrap_or_default();
+        let password = if user.is_empty() {
+            None
+        } else {
+            Some(domain_password(d, &user)?)
+        };
+        if server.is_some() || !user.is_empty() {
+            rows.push(retest_ui::DomainForm {
+                domain: d.clone(),
+                server,
+                user,
+                password,
+            });
+        }
+    }
     let password = match &args.user {
         // As `collect -u`: the environment variable, else a prompt at a
         // terminal; never the command line.
@@ -566,7 +637,8 @@ pub fn targeted_with(
                 pathwarden_collect::Secret::prompt(&format!("Password for {user}: "))?,
             ),
             None => bail!(
-                "no password: set {} or run interactively to be prompted (passwords are                  never taken from the command line)",
+                "no password: set {} or run interactively to be prompted (passwords are never \
+                 taken from the command line)",
                 pathwarden_collect::PASSWORD_ENV
             ),
         },
@@ -574,8 +646,11 @@ pub fn targeted_with(
     };
     let form = retest_ui::RetestForm {
         fingerprint: finding.fingerprint.clone(),
-        domain,
-        server: args.server.clone(),
+        domain: only,
+        server: plain,
+        domains: rows,
+        from_history,
+        home,
         auth: if args.user.is_some() {
             pathwarden_ui::collect::AuthChoice::Password
         } else {
@@ -591,20 +666,53 @@ pub fn targeted_with(
         service_reads: args.no_service_reads.then_some(false),
         task_reads: args.no_task_reads.then_some(false),
     };
-    let rec = retest_ui::targeted(&ws.for_run(&run), &dir, form, reader).map_err(|(_, body)| {
-        anyhow::anyhow!("{}", body["error"].as_str().unwrap_or("the retest failed"))
-    })?;
+    let bold = ui::BOLD;
+    let dim = ui::DIM;
+    let rec = match retest_ui::targeted(&env_ws, &dir, form, reader) {
+        Ok(rec) => rec,
+        // No domain could be read: can't tell, and nothing recorded.
+        Err((_, body)) if body["verdict"] == "cant_tell" => {
+            if args.json {
+                let mut v = body.clone();
+                v.as_object_mut().map(|o| o.remove("error"));
+                v["fingerprint"] = finding.fingerprint.clone().into();
+                v["run"] = run.id.clone().into();
+                emit_json(&v)?;
+            } else {
+                println!("{bold}Targeted retest of run {}{bold:#}", ui::safe(&run.id));
+                print_verdict(Verdict::CantTell, &finding.fingerprint, &finding.title);
+                let words = |k: &str| -> Vec<String> {
+                    body[k]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|x| x.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                for d in words("domain_lines").iter().chain(&words("details")) {
+                    println!("  {:<10}  {dim}{}{dim:#}", "", ui::safe(d));
+                }
+            }
+            return Ok(ExitCode::from(exit::CANT_TELL));
+        }
+        Err((_, body)) => bail!("{}", body["error"].as_str().unwrap_or("the retest failed")),
+    };
     if args.json {
         let mut v = retest_ui::result_json(&rec);
         v["fingerprint"] = rec.fingerprint.clone().into();
         v["run"] = run.id.clone().into();
         emit_json(&v)?;
     } else {
-        let bold = ui::BOLD;
         println!("{bold}Targeted retest of run {}{bold:#}", ui::safe(&run.id));
         print_verdict(rec.verdict, &rec.fingerprint, &finding.title);
-        let dim = ui::DIM;
-        for d in rec.details.iter().chain(&retest_ui::result_lines(&rec)) {
+        let lines = retest_ui::domain_lines(&rec);
+        for d in lines
+            .iter()
+            .chain(&rec.details)
+            .chain(&retest_ui::result_lines(&rec))
+        {
             println!("  {:<10}  {dim}{}{dim:#}", "", ui::safe(d));
         }
     }
@@ -613,6 +721,99 @@ pub fn targeted_with(
         Verdict::StillOpen => exit::FINDINGS,
         Verdict::CantTell => exit::CANT_TELL,
     }))
+}
+
+/// `--server` as given to `retest targeted`: a plain HOST (once), and
+/// DOMAIN=HOST (each domain once), as `collect --server` spells it.
+pub(crate) fn parse_domain_servers(
+    values: &[String],
+) -> Result<(Option<String>, std::collections::BTreeMap<String, String>)> {
+    let mut plain = None;
+    let mut named = std::collections::BTreeMap::new();
+    for v in values {
+        let (domain, host) = match v.split_once('=') {
+            Some((d, h)) => (Some(d.trim().trim_end_matches('.').to_ascii_lowercase()), h),
+            None => (None, v.as_str()),
+        };
+        if host.trim().is_empty() || domain.as_deref() == Some("") {
+            bail!("--server {v}: give HOST, or DOMAIN=HOST for one of the finding's domains");
+        }
+        let Some(host) = pathwarden_collect::server_host(host) else {
+            bail!(
+                "--server {v}: give the domain controller's name or address, like \
+                 dc01.contoso.local, without a port, path or user"
+            );
+        };
+        match domain {
+            None if plain.is_some() => {
+                bail!("--server names a domain controller twice; name each domain's as DOMAIN=HOST")
+            }
+            None => plain = Some(host),
+            Some(d) => {
+                if named.insert(d.clone(), host).is_some() {
+                    bail!("--server names {d}'s domain controller twice");
+                }
+            }
+        }
+    }
+    Ok((plain, named))
+}
+
+/// `--domain-user DOMAIN=USER`, each domain once.
+pub(crate) fn parse_domain_users(
+    values: &[String],
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let mut out = std::collections::BTreeMap::new();
+    for v in values {
+        let Some((d, u)) = v.split_once('=') else {
+            bail!("--domain-user {v}: give DOMAIN=USER");
+        };
+        let d = d.trim().trim_end_matches('.').to_ascii_lowercase();
+        let u = u.trim();
+        if d.is_empty() || u.is_empty() {
+            bail!("--domain-user {v}: give DOMAIN=USER");
+        }
+        if out.insert(d.clone(), u.to_string()).is_some() {
+            bail!("--domain-user names {d}'s account twice");
+        }
+    }
+    Ok(out)
+}
+
+/// The variable a domain's own password comes from:
+/// `PATHWARDEN_COLLECT_PASSWORD_FABRIKAM_LOCAL` for fabrikam.local.
+pub(crate) fn domain_password_env(domain: &str) -> String {
+    let d: String = domain
+        .trim()
+        .trim_end_matches('.')
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("{}{d}", pathwarden_core::keystore::COLLECT_PASSWORD_PREFIX)
+}
+
+/// The password of `user`, the account for `domain`: from its variable,
+/// else a prompt at a terminal; never the command line.
+fn domain_password(domain: &str, user: &str) -> Result<pathwarden_collect::Secret> {
+    let var = domain_password_env(domain);
+    if let Some(v) = pathwarden_core::keystore::secret_env(&var)? {
+        return Ok(pathwarden_collect::Secret::new(v.as_str()));
+    }
+    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        return Ok(pathwarden_collect::Secret::prompt(&format!(
+            "Password for {user} ({domain}): "
+        ))?);
+    }
+    bail!(
+        "no password for {user}: set {var} or run interactively to be prompted (passwords are \
+         never taken from the command line)"
+    )
 }
 
 /// One verdict line: `FIXED  PW-...  title`.

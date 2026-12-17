@@ -323,13 +323,22 @@ pub struct DomainRead {
 impl DomainRead {
     /// The sentence for a domain that wasn't read, naming it and its
     /// domain controller: "Couldn't reach fabrikam.local (dc01.fabrikam.local:
-    /// connection refused)."
+    /// connection refused)." A reason that is a sentence of its own
+    /// follows: "Couldn't reach fabrikam.local (dc01.fabrikam.local). The
+    /// domain controller refused the connection."
     pub fn not_read_words(&self) -> String {
         let why = self
             .why
             .as_deref()
             .map(|w| w.trim().trim_end_matches('.'))
             .filter(|w| !w.is_empty());
+        if let Some(w) = why.filter(|w| w.starts_with(|c: char| c.is_ascii_uppercase())) {
+            let at = match &self.server {
+                Some(s) => format!(" ({s})"),
+                None => String::new(),
+            };
+            return format!("Couldn't reach {}{at}. {w}.", self.domain);
+        }
         match (&self.server, why) {
             (Some(s), Some(w)) => format!("Couldn't reach {} ({s}: {w}).", self.domain),
             (Some(s), None) => format!("Couldn't reach {} ({s}).", self.domain),
@@ -2135,6 +2144,15 @@ mod tests {
             "contoso.local: read"
         );
         assert_eq!(dn_domain("CN=X,OU=Y,DC=Fabrikam,DC=local"), "fabrikam.local");
+        let sentence = DomainRead {
+            why: Some("The domain controller refused the connection. Check the name.".into()),
+            ..d
+        };
+        assert_eq!(
+            sentence.not_read_words(),
+            "Couldn't reach fabrikam.local (dc01.fabrikam.local). The domain controller refused \
+             the connection. Check the name."
+        );
     }
 
     #[test]

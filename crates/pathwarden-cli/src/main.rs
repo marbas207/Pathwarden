@@ -5237,7 +5237,11 @@ mod tests {
                 panic!("not retest targeted");
             };
             let cli = Seen(Mutex::new(Vec::new()));
-            assert!(retest_cmd::targeted_with(args, &cli).is_err());
+            // Nothing read: can't tell (exit 3), and nothing recorded.
+            assert_eq!(
+                retest_cmd::targeted_with(args, &cli).unwrap(),
+                ExitCode::from(exit::CANT_TELL)
+            );
             let app = Seen(Mutex::new(Vec::new()));
             let form = pathwarden_ui::retest_ui::RetestForm {
                 fingerprint: fp.into(),
@@ -5319,7 +5323,11 @@ mod tests {
                 panic!("not retest targeted");
             };
             let cli = Seen(Mutex::new(Vec::new()));
-            assert!(retest_cmd::targeted_with(args, &cli).is_err());
+            // Nothing read: can't tell (exit 3), and nothing recorded.
+            assert_eq!(
+                retest_cmd::targeted_with(args, &cli).unwrap(),
+                ExitCode::from(exit::CANT_TELL)
+            );
             let app = Seen(Mutex::new(Vec::new()));
             let form = pathwarden_ui::retest_ui::RetestForm {
                 fingerprint: fp.into(),

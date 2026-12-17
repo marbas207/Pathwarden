@@ -56,3 +56,26 @@
 .an-risk p + p { margin-top: 4px; }
 #an-title, #an-reason, #an-who b { unicode-bidi: isolate; }
 .rt-result p { margin: 6px 0 0; }
+
+/* Retest: each domain read from its own domain controller (#20). One line
+   says which domains; Change opens a row per domain (its domain controller,
+   another account), LDAPS and the computers' settings. */
+.rt-dialog:has(#rt-targeted:not([hidden])) { width: min(640px, calc(100vw - 32px)); }
+.rt-src { margin: 0; }
+.rt-link { padding: 0; border: 0; background: none; font: inherit; color: var(--accent); text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+.rt-link[aria-expanded="true"] { text-decoration: none; font-weight: 600; }
+.rt-more { display: grid; gap: 10px; padding: 10px 12px; border-radius: 10px; background: var(--chip); }
+.rt-more[hidden] { display: none; }
+.rt-doms { display: grid; grid-template-columns: max-content minmax(0, 1fr) max-content; gap: 8px 10px; }
+.rt-dom { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; row-gap: 6px; align-items: center; }
+.rt-dom-name { min-width: 0; display: grid; line-height: 1.25; }
+.rt-dom-name code { font: 600 0.86rem/1.4 var(--mono); background: none; padding: 0; }
+.rt-dom-tag { font-size: 0.74rem; color: var(--muted); }
+.rt-form .rt-dom input { font-size: 0.84rem; }
+.rt-dom input::placeholder { font-family: "Segoe UI", system-ui, sans-serif; }
+.rt-dom-other { font-size: 0.8rem; white-space: nowrap; }
+.rt-dom-cred { grid-column: 1 / -1; }
+.rt-dom-cred[hidden] { display: none; }
+.rt-note { margin: 0; }
+.rt-nowrap { white-space: nowrap; }
+.rt-src .tip-text { left: -60px; right: auto; transform: none; }

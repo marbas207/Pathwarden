@@ -1627,13 +1627,20 @@ fn a_loaded_run_is_shown_not_trusted() {
         }
     }
 
-    // The retest dialog starts empty: no domain, no domain controller.
+    // The retest dialog picks no domain controller from the run: each
+    // domain's is typed (or one this computer's retests read before).
     let (_, _, _, body) = request(&st, &format!("/runs/{f1}"));
     // (How it was collected is still said, as a fact.)
     assert!(!body.contains(r#"value="evil.example""#), "{body}");
     assert!(!body.contains(r#"value="dc.evil.example""#), "{body}");
-    assert!(body.contains(r#"placeholder="scale.local" value="""#));
-    assert!(body.contains(r#"placeholder="dc01.scale.local" value="""#));
+    assert!(body.contains(r#"data-history="1""#), "{body}");
+    let findings = body
+        .split(r#"data-findings=""#)
+        .nth(1)
+        .and_then(|r| r.split('"').next())
+        .unwrap();
+    assert!(!findings.contains("dc.evil.example"), "{findings}");
+    assert!(!findings.contains("&quot;s&quot;"), "{findings}");
     // Nor does the Schedule page follow it, asked for or not.
     for uri in [
         "/automate/schedule".to_string(),

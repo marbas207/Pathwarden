@@ -262,6 +262,7 @@
     var t = typeof r.at === "number" ? when(r.at) : "";
     var tip = (r.src === "run" ? "Compared with the run of " : "Retested ") + t;
     if (typeof r.d === "string" && r.d) tip += "\n" + r.d;
+    if (typeof r.dm === "string" && r.dm) tip += "\n" + r.dm;
     badge.title = tip;
   }
   function markAccepted(fp) {
@@ -860,7 +861,8 @@
       v: m.verdict,
       at: Number(m.at),
       src: "targeted",
-      d: typeof m.detail === "string" ? m.detail.slice(0, 300) : ""
+      d: typeof m.detail === "string" ? m.detail.slice(0, 300) : "",
+      dm: typeof m.domains === "string" ? m.domains.slice(0, 300) : ""
     });
     groupSummaries();
   });

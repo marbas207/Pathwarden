@@ -16,6 +16,10 @@ use tower::ServiceExt;
 
 const HOST: &str = "127.0.0.1:4243";
 
+/// One test at a time asks the retest API: the app runs one retest at a
+/// time, and answers another with "already running".
+static RETEST_API: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct App {
     router: Router,
     state: Arc<AppState>,
@@ -383,6 +387,7 @@ async fn a_later_run_without_a_source_tells_what_retest_tells() {
 
 #[tokio::test]
 async fn retest_buttons_dialog_progress_and_api() {
+    let _api = RETEST_API.lock().await;
     let a = app("all");
     // No runs: Progress says so.
     let (s, body) = a.get("/progress").await;
@@ -649,7 +654,7 @@ async fn retest_buttons_dialog_progress_and_api() {
         let (s, body) = a
             .post_json(
                 &uri,
-                serde_json::json!({"fingerprint": PW003, "domain": "contoso.local",
+                serde_json::json!({"fingerprint": PW003,
                     "auth": "password", "user": "svc", "password": "Ui-Retest-Secret-4"}),
             )
             .await;
@@ -662,7 +667,7 @@ async fn retest_buttons_dialog_progress_and_api() {
         let (s, body) = a
             .post_json(
                 &uri,
-                serde_json::json!({"fingerprint": PW003, "domain": "contoso.local",
+                serde_json::json!({"fingerprint": PW003,
                     "server": "127.0.0.1", "auth": "password", "user": "svc",
                     "password": "Ui-Retest-Secret-4", "ldaps": true}),
             )
@@ -922,7 +927,6 @@ fn srv01_read(read: bool, unreachable: bool) -> pathwarden_collect::HostRead {
 fn form(fp: &str, password: bool) -> pathwarden_ui::retest_ui::RetestForm {
     pathwarden_ui::retest_ui::RetestForm {
         fingerprint: fp.into(),
-        domain: "contoso.local".into(),
         auth: if password {
             pathwarden_ui::collect::AuthChoice::Password
         } else {
@@ -1101,4 +1105,272 @@ async fn only_held_findings_say_to_check_the_computers_on_their_path() {
     assert_eq!(d[PW006]["c"], 1);
     assert_eq!(d[PW003]["h"], "");
     assert_eq!(d[PW003]["c"], 0);
+}
+
+/// The two-forest fixture as contoso.local's domain controller has it:
+/// none of northwind.local's objects.
+fn contoso_only(dir: &Path) -> PathBuf {
+    let out = dir.join("contoso-only");
+    std::fs::create_dir_all(&out).unwrap();
+    for e in std::fs::read_dir(testdata("twoforest")).unwrap().flatten() {
+        let text = std::fs::read_to_string(e.path()).unwrap();
+        let mut doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let data = doc["data"].as_array_mut().unwrap();
+        data.retain(|o| {
+            !o["ObjectIdentifier"]
+                .as_str()
+                .unwrap()
+                .starts_with("S-1-5-21-2000-")
+        });
+        let n = data.len();
+        doc["meta"]["count"] = n.into();
+        std::fs::write(out.join(e.file_name()), doc.to_string()).unwrap();
+    }
+    out
+}
+
+/// The fingerprints of the two-forest fixture's findings in the dialog:
+/// the one across the forest trust (BOB@CONTOSO.LOCAL's GenericAll on
+/// CHILD_DA@NORTHWIND.LOCAL) and one only in NORTHWIND.LOCAL.
+fn trust_findings(findings: &serde_json::Value) -> (String, String) {
+    let all = findings.as_object().unwrap();
+    let doms = |f: &serde_json::Value| -> Vec<String> {
+        f["doms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["d"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let across = all
+        .iter()
+        .find(|(fp, f)| fp.starts_with("PW-003") && doms(f).len() == 2)
+        .unwrap_or_else(|| panic!("no finding across the trust: {findings}"))
+        .0
+        .clone();
+    let foreign = all
+        .iter()
+        .find(|(fp, f)| fp.starts_with("PW-003") && doms(f) == ["northwind.local"])
+        .unwrap_or_else(|| panic!("no finding in northwind.local: {findings}"))
+        .0
+        .clone();
+    (across, foreign)
+}
+
+/// #20: a finding's objects in two forests are read each from its own
+/// domain controller; the dialog names each domain, pre-filled from the
+/// finding, never the run's own domain for another's finding; the result
+/// says which were read, and a domain controller that answered is
+/// remembered for the next retest.
+#[tokio::test]
+async fn a_finding_across_a_forest_trust_reads_each_domain_from_its_own_dc() {
+    use pathwarden_collect::{AskedRequest, FixedRefresher};
+    use pathwarden_core::retest::Verdict;
+    use pathwarden_ui::retest_ui::{self, targeted, DomainForm, RetestForm};
+    if !pathwarden_ui::collect::BUILTIN {
+        return;
+    }
+    let _api = RETEST_API.lock().await;
+    let a = app("trust");
+    let run = a.analyze(&testdata("twoforest")).await;
+    let ws = &a.state.workspace;
+    let dir = ws.run_dir(&run).unwrap();
+    let summary = ws.run(&run).unwrap();
+
+    // The dialog: each finding with its own domains, the run's first, the
+    // other tagged by the run's trust data. No domain controller yet.
+    let (_, page) = a.get(&format!("/runs/{run}")).await;
+    assert!(page.contains(r#"data-history="0""#), "{page}");
+    let findings = attr_json(&page, "data-findings");
+    let (across, foreign) = trust_findings(&findings);
+    assert_eq!(
+        findings[&across]["doms"],
+        serde_json::json!([{"d": "contoso.local"}, {"d": "northwind.local", "t": "forest trust"}])
+    );
+    // A finding only in the other forest is that domain's, not the run's.
+    assert_eq!(
+        findings[&foreign]["doms"],
+        serde_json::json!([{"d": "northwind.local", "t": "forest trust"}])
+    );
+    assert!(page.contains("Each domain is read from its own domain controller."));
+    assert!(page.contains("Re-reads only this finding's objects. The password isn't saved."));
+    assert!(!page.contains(r#"id="rt-domain""#));
+
+    let form = |rows: Vec<DomainForm>| RetestForm {
+        fingerprint: across.clone(),
+        domains: rows,
+        home: retest_ui::home_domain(&summary),
+        auth: pathwarden_ui::collect::AuthChoice::Password,
+        user: "svc".into(),
+        password: Some(pathwarden_collect::Secret::new("Trust-Secret-20")),
+        ldaps: true,
+        ..Default::default()
+    };
+    let northwind_dc = || DomainForm {
+        domain: "northwind.local".into(),
+        server: Some("dc9.northwind.local".into()),
+        ..Default::default()
+    };
+
+    // Both read, each from its own domain controller, as the one account
+    // (the run's domain's, named so in the other forest).
+    let fake = FixedRefresher::new(testdata("twoforest"), vec![]);
+    let rec = targeted(ws, &dir, form(vec![northwind_dc()]), &fake).unwrap();
+    assert_eq!(rec.verdict, Verdict::StillOpen, "{rec:?}");
+    assert_eq!(
+        *fake.requests.lock().unwrap(),
+        [
+            AskedRequest {
+                domain: "contoso.local".into(),
+                server: None,
+                user: Some("svc".into()),
+                locate_dc: true,
+            },
+            AskedRequest {
+                domain: "northwind.local".into(),
+                server: Some("dc9.northwind.local".into()),
+                user: Some("contoso.local\\svc".into()),
+                locate_dc: false,
+            },
+        ]
+    );
+    {
+        let asked = fake.asked.lock().unwrap();
+        assert!(asked[0]
+            .ids
+            .iter()
+            .all(|i| !i.starts_with("S-1-5-21-2000-")));
+        assert!(asked[1]
+            .ids
+            .iter()
+            .all(|i| !i.starts_with("S-1-5-21-1000-")));
+        assert_eq!(
+            asked[1].domain_sid.as_deref(),
+            Some("S-1-5-21-2000-2000-2000")
+        );
+    }
+    assert_eq!(
+        retest_ui::domain_lines(&rec),
+        ["contoso.local: read", "northwind.local: read"]
+    );
+    let json = retest_ui::result_json(&rec);
+    assert_eq!(json["domains"][1]["server"], "dc9.northwind.local");
+    assert_eq!(json["domain_lines"][0], "contoso.local: read");
+    // Kept with the result, readable by an older log too.
+    let log = retest_ui::load_log(&dir);
+    assert_eq!(log.results.last().unwrap().domains.len(), 2);
+
+    // The domain controllers that answered are remembered (never the
+    // account), and the dialog starts from them.
+    let env = ws.for_run(&summary);
+    let remembered = retest_ui::remembered_servers(&env);
+    assert_eq!(remembered["northwind.local"], "dc9.northwind.local");
+    assert_eq!(remembered["contoso.local"], "dc01.contoso.local");
+    let saved = std::fs::read_to_string(env.env_dir().join(retest_ui::SERVERS_FILE)).unwrap();
+    assert!(
+        !saved.contains("svc") && !saved.contains("Trust-Secret-20"),
+        "{saved}"
+    );
+    let (_, page) = a.get(&format!("/runs/{run}")).await;
+    let findings = attr_json(&page, "data-findings");
+    assert_eq!(
+        findings[&foreign]["doms"],
+        serde_json::json!([{"d": "northwind.local", "s": "dc9.northwind.local", "t": "forest trust"}])
+    );
+
+    // Northwind's domain controller doesn't answer: can't tell, naming it,
+    // whatever contoso's says (which holds none of northwind's objects).
+    let mut fake = FixedRefresher::new(contoso_only(&a.dir), vec![]);
+    fake.fail = vec![("northwind.local".into(), "connection refused".into())];
+    let rec = targeted(ws, &dir, form(vec![northwind_dc()]), &fake).unwrap();
+    assert_eq!(rec.verdict, Verdict::CantTell, "{rec:?}");
+    assert!(
+        rec.details
+            .iter()
+            .any(|d| d.starts_with("Couldn't reach northwind.local (dc9.northwind.local")),
+        "{rec:?}"
+    );
+    assert_eq!(
+        retest_ui::domain_lines(&rec),
+        [
+            "contoso.local: read",
+            "northwind.local: couldn't reach dc9.northwind.local"
+        ]
+    );
+    assert!(rec.details.iter().all(|d| !d.contains("svc")), "{rec:?}");
+
+    // Neither answers: can't tell, nothing recorded.
+    let before = retest_ui::load_log(&dir).results.len();
+    let mut fake = FixedRefresher::new(testdata("twoforest"), vec![]);
+    fake.fail = vec![
+        ("northwind.local".into(), "connection refused".into()),
+        ("contoso.local".into(), "connection refused".into()),
+    ];
+    let (code, body) = targeted(ws, &dir, form(vec![northwind_dc()]), &fake).unwrap_err();
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["verdict"], "cant_tell", "{body}");
+    assert_eq!(body["domain_lines"].as_array().unwrap().len(), 2, "{body}");
+    assert_eq!(retest_ui::load_log(&dir).results.len(), before);
+
+    // Only one of its domains (--domain): the other isn't read, so it
+    // can't be fixed.
+    let fake = FixedRefresher::new(testdata("twoforest"), vec![]);
+    let mut only = form(vec![]);
+    only.domain = "northwind.local".into();
+    only.server = Some("dc9.northwind.local".into());
+    let rec = targeted(ws, &dir, only, &fake).unwrap();
+    assert_ne!(rec.verdict, Verdict::Fixed, "{rec:?}");
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
+
+    // A domain the finding doesn't touch, a plain domain controller for
+    // two domains: said before anything is contacted.
+    let fake = FixedRefresher::new(testdata("twoforest"), vec![]);
+    let mut wrong = form(vec![]);
+    wrong.domain = "elsewhere.local".into();
+    let (code, body) = targeted(ws, &dir, wrong, &fake).unwrap_err();
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body["error"],
+        "This finding has no objects in elsewhere.local. Its domains are contoso.local and \
+         northwind.local."
+    );
+    let mut plain = form(vec![]);
+    plain.server = Some("dc01.contoso.local".into());
+    let (code, body) = targeted(ws, &dir, plain, &fake).unwrap_err();
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
+    assert!(fake.requests.lock().unwrap().is_empty());
+
+    // The API: each row's domain controller; nothing listening on either,
+    // so can't tell, nothing recorded, no password in the answer.
+    let (s, body) = a
+        .post_json(
+            &format!("/api/runs/{run}/retest"),
+            serde_json::json!({"fingerprint": across, "auth": "password", "user": "svc",
+                "password": "Trust-Secret-20", "ldaps": true,
+                "domains": [{"domain": "contoso.local", "server": "127.0.0.1"},
+                            {"domain": "northwind.local", "server": "127.0.0.1"}]}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let j: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(j["verdict"], "cant_tell", "{body}");
+    assert_eq!(
+        j["domain_lines"],
+        serde_json::json!([
+            "contoso.local: couldn't reach 127.0.0.1",
+            "northwind.local: couldn't reach 127.0.0.1"
+        ])
+    );
+    assert!(!body.contains("Trust-Secret-20"), "{body}");
+    assert_eq!(retest_ui::load_log(&dir).results.len(), before + 1);
+    // A row for a domain the finding doesn't have.
+    let (s, body) = a
+        .post_json(
+            &format!("/api/runs/{run}/retest"),
+            serde_json::json!({"fingerprint": across,
+                "domains": [{"domain": "fabrikam.com", "server": "dc01.fabrikam.com"}]}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("no objects in fabrikam.com"), "{body}");
 }

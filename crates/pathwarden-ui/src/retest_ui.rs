@@ -170,6 +170,38 @@ pub struct RetestRecord {
     /// Computers on its path whose sessions or local groups it rests on.
     #[serde(default)]
     pub hosts_total: usize,
+    /// Each domain it read, or tried to, with its domain controller. Empty
+    /// in results recorded before domains were.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<DomainRecord>,
+}
+
+/// One domain of a retest as its result keeps it: which domain controller,
+/// and whether it was read. Never why not (the reason is in the details).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DomainRecord {
+    pub domain: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    #[serde(default)]
+    pub reached: bool,
+}
+
+impl DomainRecord {
+    fn read(&self) -> targeted::DomainRead {
+        targeted::DomainRead {
+            domain: self.domain.clone(),
+            server: self.server.clone(),
+            reached: self.reached,
+            why: None,
+        }
+    }
+}
+
+/// One line per domain a result read: "fabrikam.local: couldn't reach
+/// dc01.fabrikam.local", "contoso.local: read".
+pub fn domain_lines(rec: &RetestRecord) -> Vec<String> {
+    rec.domains.iter().map(|d| d.read().line()).collect()
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -304,6 +336,10 @@ struct Latest {
     /// A short line for the tooltip.
     #[serde(skip_serializing_if = "String::is_empty")]
     d: String,
+    /// The domains a targeted retest read, one short line
+    /// ("contoso.local: read · fabrikam.local: couldn't reach dc01").
+    #[serde(skip_serializing_if = "String::is_empty")]
+    dm: String,
     /// "Can't tell" from the later run only because it didn't read sessions
     /// or local groups ([`core_retest::held`]).
     #[serde(skip)]
@@ -493,6 +529,7 @@ fn states(st: &AppState, r: &RunSummary) -> Vec<FindingState> {
                     at: x.at,
                     src: "targeted",
                     d: short_detail(x.refreshed, x.hosts, &x.details),
+                    dm: domain_lines(x).join(" · "),
                     held: false,
                 },
                 Evidence::LaterRun { run, present } => {
@@ -510,6 +547,7 @@ fn states(st: &AppState, r: &RunSummary) -> Vec<FindingState> {
                         at: run.created_at,
                         src: "run",
                         d: why.into_iter().next().unwrap_or_default(),
+                        dm: String::new(),
                         held,
                     }
                 }
@@ -923,18 +961,41 @@ pub fn page_parts(st: &AppState, r: &RunSummary) -> PageParts {
         .iter()
         .filter(|s| s.latest.as_ref().is_some_and(|l| l.v == Verdict::Fixed))
         .count();
+    // Each finding's domains, each with the domain controller to read it
+    // from: the one a retest last read it from, else the collection's.
+    let slice = st.workspace.run_dir(&r.id).and_then(|d| slice(&d));
+    let servers = default_servers(&st.workspace.for_run(r), r);
+    let home = home_domain(r);
     for s in &states {
+        let doms: Vec<serde_json::Value> = match (&slice, s.targetable) {
+            (Some(sl), true) => sl
+                .finding(&s.finding.fingerprint)
+                .map(|sf| {
+                    ordered_domains(sl, sf, home.as_deref())
+                        .into_iter()
+                        .map(|g| {
+                            let mut d = serde_json::json!({ "d": g.domain });
+                            if let Some(dc) = servers.get(&g.domain) {
+                                d["s"] = dc.clone().into();
+                            }
+                            // Across a trust, as the run's trust data says.
+                            if home.as_deref() != Some(g.domain.as_str()) {
+                                if let Some(t) = sl.trust_tag(&g.domain) {
+                                    d["t"] = t.into();
+                                }
+                            }
+                            d
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
         data.insert(
             s.finding.fingerprint.clone(),
             serde_json::json!({
                 "title": s.finding.title,
-                // Not for a run loaded from the history: where this
-                // computer signs in is never picked by repository content.
-                "domain": if r.shared.is_some() {
-                    String::new()
-                } else {
-                    s.finding.domain.clone().unwrap_or_default().to_ascii_lowercase()
-                },
+                "doms": doms,
                 "t": u8::from(s.targetable),
                 "n": s.objects,
                 "c": s.hosts,
@@ -972,6 +1033,120 @@ pub fn page_parts(st: &AppState, r: &RunSummary) -> PageParts {
     }
 }
 
+/// A run's own domain: the one it collected first, else its first. Not for
+/// a run loaded from the history: its summary is repository content.
+pub fn home_domain(r: &RunSummary) -> Option<String> {
+    if r.shared.is_some() {
+        return None;
+    }
+    r.collection
+        .as_ref()
+        .map(|c| c.domain.clone())
+        .or_else(|| r.domains.first().cloned())
+        .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase())
+        .filter(|d| !d.is_empty())
+}
+
+/// A finding's domains in the order the dialog and the retest take them:
+/// the run's own domain first, then by name.
+pub fn ordered_domains(
+    slice: &Slice,
+    sf: &targeted::SliceFinding,
+    home: Option<&str>,
+) -> Vec<targeted::DomainGroup> {
+    let mut groups = slice.domains_of(sf);
+    if let Some(i) = home.and_then(|h| groups.iter().position(|g| g.domain == h)) {
+        let g = groups.remove(i);
+        groups.insert(0, g);
+    }
+    groups
+}
+
+/// Each domain's domain controller a retest last read it from, in the
+/// environment's folder: domain controllers only, never an account or a
+/// password. It never leaves this computer.
+pub const SERVERS_FILE: &str = "retest-servers.json";
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct RememberedServers {
+    /// Domain (lower case) to domain controller.
+    #[serde(default)]
+    servers: std::collections::BTreeMap<String, String>,
+}
+
+/// The domain controllers retests in `ws`'s environment last read each
+/// domain from. Anything that isn't a domain controller's name is left out.
+pub fn remembered_servers(ws: &Workspace) -> std::collections::BTreeMap<String, String> {
+    std::fs::read_to_string(ws.env_dir().join(SERVERS_FILE))
+        .ok()
+        .and_then(|t| serde_json::from_str::<RememberedServers>(&t).ok())
+        .map(|r| {
+            r.servers
+                .into_iter()
+                .filter_map(|(d, h)| {
+                    let d = pathwarden_collect::server_host(&d)?;
+                    Some((d, pathwarden_collect::server_host(&h)?))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Remembers the domain controller each domain was read from (written
+/// atomically). A failure to save is only logged: the retest stands.
+fn remember_servers(ws: &Workspace, read: &[(String, String)]) {
+    static WRITE: Mutex<()> = Mutex::new(());
+    if read.is_empty() {
+        return;
+    }
+    let _w = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = remembered_servers(ws);
+    for (d, h) in read {
+        all.insert(d.clone(), h.clone());
+    }
+    let text = match serde_json::to_string_pretty(&RememberedServers { servers: all }) {
+        Ok(t) => t,
+        Err(_) => return,
+    };
+    let path = ws.env_dir().join(SERVERS_FILE);
+    if let Err(e) = pathwarden_core::config_edit::write_atomic(&path, &text) {
+        pathwarden_core::logs::note(&format!(
+            "The domain controllers read couldn't be remembered: {e}"
+        ));
+    }
+}
+
+/// The domain controller to read each domain of `run` from when none is
+/// given: the one a retest last read it from, else the one its collection
+/// named (not for a run loaded from the history, whose summary is
+/// repository content). Domains are lower case.
+pub fn default_servers(
+    ws: &Workspace,
+    run: &RunSummary,
+) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    if let Some(c) = run.collection.as_ref().filter(|_| run.shared.is_none()) {
+        let mut named: Vec<(&str, &str)> = c
+            .trusted_servers
+            .iter()
+            .map(|(d, h)| (d.as_str(), h.as_str()))
+            .collect();
+        if let Some(h) = c.server.as_deref() {
+            named.push((c.domain.as_str(), h));
+        }
+        for (d, h) in named {
+            if let (Some(d), Some(h)) = (
+                pathwarden_collect::server_host(d),
+                pathwarden_collect::server_host(h),
+            ) {
+                out.insert(d, h);
+            }
+        }
+    }
+    out.extend(remembered_servers(ws));
+    out
+}
+
 fn dialogs(
     r: &RunSummary,
     data: serde_json::Map<String, serde_json::Value>,
@@ -984,17 +1159,13 @@ fn dialogs(
     let current = cfg!(windows) && c.is_none_or(|c| c.current_user);
     format!(
         r##"<link rel="stylesheet" href="/static/retest.css">{SPRITE}
-<dialog id="rt-dialog" class="card rt-dialog" aria-labelledby="rt-d-title" data-run="{id}" data-builtin="{builtin}" data-windows="{windows}" data-findings="{findings}">
+<dialog id="rt-dialog" class="card rt-dialog" aria-labelledby="rt-d-title" data-run="{id}" data-builtin="{builtin}" data-windows="{windows}" data-history="{history}" data-findings="{findings}">
   <form method="dialog" class="rt-close-form"><button class="rt-x" value="close" aria-label="Close">{i_x}</button></form>
   <p class="eyebrow">Retest</p>
   <h2 class="sub" id="rt-d-title"></h2>
   <section id="rt-targeted" hidden>
     <p class="muted small" id="rt-objects"></p>
     <form id="rt-form" class="rt-form" autocomplete="off">
-      <div class="rt-grid">
-        <label>Domain<input name="domain" id="rt-domain" required spellcheck="false" placeholder="scale.local" value="{c_domain}"></label>
-        <label>Domain controller <span class="muted">(optional)</span><input name="server" id="rt-server" spellcheck="false" placeholder="dc01.scale.local" value="{c_server}"></label>
-      </div>
       <fieldset class="rt-auth"><legend>Sign in as</legend>
         <label class="rt-radio"><input type="radio" name="auth" value="current"{cur_checked}> My Windows account</label>
         <label class="rt-radio"><input type="radio" name="auth" value="password"{pw_checked}> A user and password</label>
@@ -1003,12 +1174,14 @@ fn dialogs(
         <label>User<input name="user" id="rt-user" spellcheck="false" placeholder="SCALE\svc-pathwarden"></label>
         <label>Password<input name="password" id="rt-password" type="password" autocomplete="new-password"></label>
       </div>
-      <label class="rt-check"><input type="checkbox" name="ldaps" id="rt-ldaps"{ldaps_checked}> Use LDAPS (needed with a password)</label>
-      <div class="rt-hosts">
+      <p class="rt-src muted small"><span id="rt-src-text"></span> <span class="rt-nowrap"><span id="rt-src-last"></span><span class="tip"><button type="button" class="tip-btn" aria-label="About: domains" aria-describedby="tip-rt-src">{i_info}</button><span class="tip-text" role="tooltip" id="tip-rt-src">Each domain is read from its own domain controller. Fixed only when every domain was read. Domain controllers are remembered, passwords never.</span></span> · <button type="button" class="rt-link" id="rt-change" aria-expanded="false" aria-controls="rt-more">Change</button></span></p>
+      <div class="rt-more" id="rt-more" hidden>
+        <div class="rt-doms" id="rt-doms"></div>
+        <label class="rt-check"><input type="checkbox" name="ldaps" id="rt-ldaps"{ldaps_checked}> Use LDAPS (needed with a password)</label>
         <label class="rt-check"><input type="checkbox" name="kerberos_only" id="rt-kerberos-only" checked> Kerberos only for computers</label>
         <label class="rt-check"><input type="checkbox" name="smb_signing" id="rt-smb-signing" checked> Require SMB signing</label>
       </div>
-      <p class="rt-limit">{i_alert}<span>Re-reads only this finding's objects and computers; new paths elsewhere aren't found. The password isn't saved.</span></p>
+      <p class="rt-note muted small">Re-reads only this finding's objects. The password isn't saved.</p>
     </form>
   </section>
   <p class="rt-why muted small" id="rt-why" hidden></p>
@@ -1055,8 +1228,7 @@ fn dialogs(
         windows = u8::from(cfg!(windows)),
         findings = crate::pages::json_attr(&serde_json::Value::Object(data).to_string()),
         accepted = crate::pages::json_attr(&serde_json::Value::Object(notes).to_string()),
-        c_domain = crate::pages::attr(c.map(|c| c.domain.as_str()).unwrap_or_default()),
-        c_server = crate::pages::attr(c.and_then(|c| c.server.as_deref()).unwrap_or_default()),
+        history = u8::from(r.shared.is_some()),
         cur_checked = if current { " checked" } else { "" },
         pw_checked = if current { "" } else { " checked" },
         cred_hidden = if current { " hidden" } else { "" },
@@ -1085,8 +1257,25 @@ const SPRITE: &str = r#"<svg class="sprite" width="0" height="0" aria-hidden="tr
 #[serde(default)]
 pub struct RetestForm {
     pub fingerprint: String,
+    /// Read only this domain of the finding's (`pathwarden retest
+    /// targeted --domain`); empty: every domain the finding needs, each
+    /// from its own domain controller.
     pub domain: String,
+    /// The domain controller of a finding in one domain (or of `domain`).
     pub server: Option<String>,
+    /// Each domain's domain controller, and another account for it (the
+    /// dialog's rows, `--server DOMAIN=HOST`, `--domain-user DOMAIN=USER`).
+    pub domains: Vec<DomainForm>,
+    /// The run was loaded from the history: its summary and slice are
+    /// repository content, so every domain read needs a domain controller
+    /// given here (or the domain named in `domain`). Set by the caller.
+    #[serde(skip)]
+    pub from_history: bool,
+    /// The run's own domain ([`home_domain`]): a user name without a
+    /// domain is that domain's when another domain is read. Set by the
+    /// caller.
+    #[serde(skip)]
+    pub home: Option<String>,
     pub auth: AuthChoice,
     pub user: String,
     /// Read straight into a [`Secret`]: zeroed when the form is dropped.
@@ -1108,6 +1297,20 @@ pub struct RetestForm {
     /// Their scheduled tasks, likewise with `[collect] task_reads` and
     /// `--no-task-reads`.
     pub task_reads: Option<bool>,
+}
+
+/// One domain's row of the retest form. `Debug` shows the password as
+/// `Secret(<redacted>)`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct DomainForm {
+    pub domain: String,
+    /// Its domain controller; empty: one found through DNS.
+    pub server: Option<String>,
+    /// Another account for this domain, with a password; empty: the
+    /// form's own sign-in.
+    pub user: String,
+    pub password: Option<Secret>,
 }
 
 /// One targeted retest at a time (each contacts a domain controller).
@@ -1181,6 +1384,9 @@ async fn retest(
             pathwarden_core::logs::note_run(d, &id, l.name());
         }
     }
+    let mut form = form;
+    form.from_history = summary.shared.is_some();
+    form.home = home_domain(&summary);
     // The password typed for it never reaches the log.
     let masked = form
         .password
@@ -1237,6 +1443,9 @@ pub fn result_json(rec: &RetestRecord) -> serde_json::Value {
         "at": rec.at,
         "detail": short_detail(rec.refreshed, rec.hosts, &rec.details),
         "lines": result_lines(rec),
+        "domains": rec.domains,
+        "domain_lines": domain_lines(rec),
+        "domain_summary": domain_lines(rec).join(" · "),
     })
 }
 
@@ -1272,10 +1481,66 @@ fn failure(status: StatusCode, message: impl Into<String>) -> Failure {
     (status, serde_json::json!({ "error": message.into() }))
 }
 
+/// One domain to read: where, as whom, and what.
+struct DomainPlan {
+    domain: String,
+    req: pathwarden_collect::CollectRequest,
+    target: RefreshTarget,
+    /// Why its computers aren't read, when they aren't.
+    skipped: Option<&'static str>,
+}
+
+fn clean_domain(d: &str) -> String {
+    d.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// A bad field of the form, as the dialog shows it.
+fn field_failure(field: &str, message: impl Into<String>) -> Failure {
+    (
+        StatusCode::BAD_REQUEST,
+        serde_json::json!({ "error": message.into(), "field": field }),
+    )
+}
+
+/// The domains' names in a sentence: "a", "a and b", "a, b and c".
+fn and_list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// Why one domain's read failed, in plain words (the detail goes to the
+/// retest's log). No account name.
+fn read_failure_words(e: &anyhow::Error, names: &[String]) -> String {
+    // Already in plain words (no Kerberos ticket): as is.
+    if let Some(ce) = e.downcast_ref::<pathwarden_collect::ConnectionError>() {
+        return collect::scrub_detail(&ce.to_string(), names);
+    }
+    let text = format!("{e:#}");
+    pathwarden_core::logs::note(&format!("The retest failed: {text}"));
+    match Problem::classify(&text) {
+        Problem::Other | Problem::Settings => {
+            "The read failed. Settings › Logs has the details.".to_string()
+        }
+        p => p.explain().to_string(),
+    }
+}
+
 /// Re-reads the finding's objects, and the sessions and local groups of the
 /// computers on its path, with `reader` (the built-in collector, or a fake
 /// in tests); re-evaluates and records the result (blocking). Shared with
 /// `pathwarden retest targeted`.
+///
+/// Each domain the finding's objects are in is read from its own domain
+/// controller (#20): the one given for it, else one found through DNS by
+/// its full name. Every domain is signed in to with the form's account,
+/// unless its row gives another. A domain controller of another domain
+/// answers "no such object" for what it doesn't hold, so nothing it says
+/// counts, and the finding is fixed only when every domain it needs was
+/// read. A domain that couldn't be read is named in the result ("can't
+/// tell"); when none could, the retest fails and nothing is recorded.
 ///
 /// The computers are read unless `form.no_hosts`, as the sign-in allows
 /// ([`pathwarden_collect::host_reader`]): with a user and password over
@@ -1301,17 +1566,96 @@ pub fn targeted(
     if let Some(why) = &sf.unsupported {
         return Err(failure(StatusCode::CONFLICT, why.clone()));
     }
-    // The domain object, so the parser knows the domain.
-    let domain_sid = slice
-        .nodes
-        .iter()
-        .find(|n| sf.refresh.contains(&n.id))
-        .and_then(|n| n.domain_sid.clone());
-    let no_hosts = form.no_hosts;
+    let RetestForm {
+        domain: only,
+        server,
+        domains: rows,
+        from_history,
+        home,
+        auth,
+        user,
+        password,
+        ldaps,
+        skip_verify,
+        allow_ntlm,
+        allow_unsigned_smb,
+        no_hosts,
+        service_reads,
+        task_reads,
+        ..
+    } = form;
+
+    // The finding's domains, the run's own first; or the one asked for.
+    let all = ordered_domains(&slice, sf, home.as_deref());
+    let names: Vec<String> = all.iter().map(|g| g.domain.clone()).collect();
+    let only = clean_domain(&only);
+    let groups: Vec<targeted::DomainGroup> = if only.is_empty() {
+        all
+    } else {
+        let g: Vec<_> = all.into_iter().filter(|g| g.domain == only).collect();
+        if g.is_empty() {
+            return Err(field_failure(
+                "domain",
+                format!(
+                    "This finding has no objects in {only}. Its {} {}.",
+                    if names.len() == 1 {
+                        "domain is"
+                    } else {
+                        "domains are"
+                    },
+                    and_list(&names)
+                ),
+            ));
+        }
+        g
+    };
+    // Each row names one of the finding's domains, once.
+    let mut by_row: std::collections::HashMap<String, DomainForm> = Default::default();
+    for row in rows {
+        let d = clean_domain(&row.domain);
+        if !names.contains(&d) {
+            return Err(field_failure(
+                "domains",
+                format!(
+                    "This finding has no objects in {d}. Its {} {}.",
+                    if names.len() == 1 {
+                        "domain is"
+                    } else {
+                        "domains are"
+                    },
+                    and_list(&names)
+                ),
+            ));
+        }
+        if by_row.insert(d.clone(), row).is_some() {
+            return Err(field_failure(
+                "domains",
+                format!("{d} is given twice. Give it once."),
+            ));
+        }
+    }
+    let plain_server = server
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if plain_server.is_some() && groups.len() > 1 {
+        return Err(field_failure(
+            "server",
+            format!(
+                "This finding is in {} domains ({}). Give each one's domain controller with its \
+                 domain.",
+                groups.len(),
+                and_list(&names)
+            ),
+        ));
+    }
+
     // The stored credentials switches, as Collect and the command
     // line read them: the form's, else the run environment's `[collect]`.
-    let service_reads = collect::service_reads_of(ws, form.service_reads.unwrap_or(true));
-    let task_reads = collect::task_reads_of(ws, form.task_reads.unwrap_or(true));
+    let service_reads = collect::service_reads_of(ws, service_reads.unwrap_or(true));
+    let task_reads = collect::task_reads_of(ws, task_reads.unwrap_or(true));
+    let (hosts, _) = slice.host_targets(sf);
 
     let mut rnd = [0u8; 4];
     let _ = getrandom::getrandom(&mut rnd);
@@ -1319,103 +1663,193 @@ pub fn targeted(
         "retest-{}",
         rnd.iter().map(|b| format!("{b:02x}")).collect::<String>()
     ));
-    let collect_form = CollectForm {
-        resume: false,
-        domain: form.domain,
-        server: form.server,
-        auth: form.auth,
-        user: form.user,
-        password: form.password,
-        ldaps: form.ldaps,
-        skip_verify: form.skip_verify,
-        allow_plain: false,
-        allow_ntlm: form.allow_ntlm,
-        allow_unsigned_smb: form.allow_unsigned_smb,
-        service_reads: None,
-        task_reads: None,
-        depth: Depth::Quick,
-        collector: Collector::Builtin,
-        sharphound: String::new(),
-        keep: false,
-        env: None,
-        new_env: None,
-        env_auto: false,
-        label: None,
-        trusted: Vec::new(),
-        trusted_servers: Default::default(),
-        also: None,
-    };
-    let mut req = collect::build_request(collect_form, out.clone()).map_err(|e| {
-        (
-            StatusCode::BAD_REQUEST,
-            serde_json::json!({ "error": e.message, "field": e.field }),
-        )
-    })?;
-    req.service_reads = service_reads;
-    req.task_reads = task_reads;
-    // The computers on its path, when they can be read with this sign-in.
-    let (hosts, _) = slice.host_targets(sf);
-    let skipped = if hosts.is_empty() {
-        None
-    } else if no_hosts {
-        Some(targeted::HOSTS_NOT_READ)
-    } else if pathwarden_collect::host_reader(&req.auth).is_none() {
-        Some(targeted::HOSTS_NEED_PASSWORD)
-    } else {
-        None
-    };
-    let target = RefreshTarget {
-        ids: sf.refresh.clone(),
-        group_dns: sf.groups.clone(),
-        domain_sid,
-        hosts: if skipped.is_some() { Vec::new() } else { hosts },
-    };
-    let refreshed = reader.refresh(&req, &target);
-    let server = req.server.clone();
-    // Zeroes the password: nothing below needs it.
-    drop(req);
-    let result = refreshed
-        .map_err(|e| {
-            // Already in plain words (no Kerberos ticket): as is.
-            if let Some(ce) = e.downcast_ref::<pathwarden_collect::ConnectionError>() {
-                return failure(StatusCode::UNPROCESSABLE_ENTITY, ce.to_string());
-            }
-            let text = format!("{e:#}");
-            // The detail goes to the retest's log; the dialog says it plainly.
-            pathwarden_core::logs::note(&format!("The retest failed: {text}"));
-            let message = match Problem::classify(&text) {
-                Problem::Other | Problem::Settings => {
-                    "The retest failed. Settings › Logs has the details.".to_string()
+
+    // Every domain's request first: a field that's wrong is said before
+    // anything is contacted.
+    let mut plans: Vec<DomainPlan> = Vec::new();
+    let mut accounts: Vec<String> = Vec::new();
+    for (i, g) in groups.iter().enumerate() {
+        let row = by_row.remove(&g.domain);
+        let row_server = row
+            .as_ref()
+            .and_then(|r| r.server.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let dc = row_server.or_else(|| plain_server.clone());
+        // A run from the history never picks where this computer signs in.
+        if from_history && dc.is_none() && only != g.domain {
+            return Err(field_failure(
+                "server",
+                format!(
+                    "This run is from the run history: give {}'s domain controller.",
+                    g.domain
+                ),
+            ));
+        }
+        let other = row.filter(|r| !r.user.trim().is_empty());
+        let (auth, user, password) = match other {
+            Some(r) => (AuthChoice::Password, r.user.trim().to_string(), r.password),
+            None => {
+                // A bare name is the run's own domain's account.
+                let mut u = user.trim().to_string();
+                if let Some(h) = home.as_deref().filter(|h| *h != g.domain) {
+                    if !u.is_empty() && !u.contains('\\') && !u.contains('@') {
+                        u = format!("{h}\\{u}");
+                    }
                 }
-                p => p.explain().to_string(),
-            };
-            failure(StatusCode::UNPROCESSABLE_ENTITY, message)
-        })
-        .and_then(|r| {
-            let mut ing = pathwarden_core::ingest::Ingestor::new();
-            for f in &r.files {
-                ing.ingest_path(f).map_err(|e| {
-                    pathwarden_core::logs::note(&format!("Couldn't read what was re-read: {e}"));
-                    failure(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "The retest's results couldn't be read. Try again.".to_string(),
-                    )
-                })?;
+                (
+                    auth,
+                    u,
+                    password
+                        .as_ref()
+                        .map(|p| Secret::new(p.expose().to_string())),
+                )
             }
-            let (fresh, _) = ing.finish();
-            let reads = targeted::HostReads {
-                reads: r.hosts,
-                skipped: skipped.map(str::to_string),
-                deleted: r.deleted,
-                domains: Vec::new(),
-            };
-            slice
-                .retest_with(&fingerprint, &fresh, &reads, analyze::now())
-                .map_err(|e| failure(StatusCode::CONFLICT, e))
-                .map(|o| (o, r.server))
+        };
+        let collect_form = CollectForm {
+            resume: false,
+            domain: g.domain.clone(),
+            server: dc,
+            auth,
+            user,
+            password,
+            ldaps,
+            skip_verify,
+            allow_plain: false,
+            allow_ntlm,
+            allow_unsigned_smb,
+            service_reads: None,
+            task_reads: None,
+            depth: Depth::Quick,
+            collector: Collector::Builtin,
+            sharphound: String::new(),
+            keep: false,
+            env: None,
+            new_env: None,
+            env_auto: false,
+            label: None,
+            trusted: Vec::new(),
+            trusted_servers: Default::default(),
+            also: None,
+        };
+        let mut req =
+            collect::build_request(collect_form, out.join(i.to_string())).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({ "error": e.message, "field": e.field, "domain": g.domain }),
+                )
+            })?;
+        req.service_reads = service_reads;
+        req.task_reads = task_reads;
+        // None named: one found by its full name, so Kerberos and the
+        // LDAPS certificate get a name.
+        req.locate_dc = req.server.is_none();
+        accounts.extend(collect::account_names(&req));
+        // The computers on its path in this domain.
+        let mine: Vec<targeted::SliceHost> = hosts
+            .iter()
+            .filter(|h| slice.domain_of(&h.id).map_or(i == 0, |d| d == g.domain))
+            .cloned()
+            .collect();
+        let skipped = if mine.is_empty() {
+            None
+        } else if no_hosts {
+            Some(targeted::HOSTS_NOT_READ)
+        } else if pathwarden_collect::host_reader(&req.auth).is_none() {
+            Some(targeted::HOSTS_NEED_PASSWORD)
+        } else {
+            None
+        };
+        plans.push(DomainPlan {
+            domain: g.domain.clone(),
+            target: RefreshTarget {
+                ids: g.ids.clone(),
+                group_dns: g.groups.clone(),
+                // The domain object, so the parser knows the domain.
+                domain_sid: g.sid.clone(),
+                hosts: if skipped.is_some() { Vec::new() } else { mine },
+            },
+            req,
+            skipped,
         });
+    }
+    drop(password);
+
+    // Each domain from its own domain controller, one after another.
+    let mut files = Vec::new();
+    let mut reads = targeted::HostReads::default();
+    for p in plans {
+        let asked = p.req.server.clone();
+        let refreshed = reader.refresh(&p.req, &p.target);
+        // Zeroes the password: nothing below needs it.
+        drop(p.req);
+        if reads.skipped.is_none() {
+            reads.skipped = p.skipped.map(str::to_string);
+        }
+        match refreshed {
+            Ok(r) => {
+                files.extend(r.files);
+                reads.reads.extend(r.hosts);
+                reads.deleted.extend(r.deleted);
+                reads.domains.push(targeted::DomainRead {
+                    domain: p.domain,
+                    server: r.server.or(asked),
+                    reached: true,
+                    why: None,
+                });
+            }
+            Err(e) => reads.domains.push(targeted::DomainRead {
+                domain: p.domain,
+                server: asked,
+                reached: false,
+                why: Some(read_failure_words(&e, &accounts)),
+            }),
+        }
+    }
+    let domain_reads = reads.domains.clone();
+    let records: Vec<DomainRecord> = domain_reads
+        .iter()
+        .map(|d| DomainRecord {
+            domain: d.domain.clone(),
+            server: d.server.clone(),
+            reached: d.reached,
+        })
+        .collect();
+    if !domain_reads.iter().any(|d| d.reached) {
+        let _ = std::fs::remove_dir_all(&out);
+        // Nothing was read: nothing is recorded.
+        let details: Vec<String> = domain_reads.iter().map(|d| d.not_read_words()).collect();
+        let lines: Vec<String> = domain_reads.iter().map(|d| d.line()).collect();
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            serde_json::json!({
+                "error": details.join(" "),
+                "verdict": Verdict::CantTell,
+                "label": Verdict::CantTell.label(),
+                "details": details,
+                "domain_lines": lines,
+            }),
+        ));
+    }
+    let result = (|| {
+        let mut ing = pathwarden_core::ingest::Ingestor::new();
+        for f in &files {
+            ing.ingest_path(f).map_err(|e| {
+                pathwarden_core::logs::note(&format!("Couldn't read what was re-read: {e}"));
+                failure(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "The retest's results couldn't be read. Try again.".to_string(),
+                )
+            })?;
+        }
+        let (fresh, _) = ing.finish();
+        slice
+            .retest_with(&fingerprint, &fresh, &reads, analyze::now())
+            .map_err(|e| failure(StatusCode::CONFLICT, e))
+    })();
     let _ = std::fs::remove_dir_all(&out);
-    let (outcome, dc) = result?;
+    let outcome = result?;
     let rec = RetestRecord {
         fingerprint,
         at: analyze::now(),
@@ -1423,9 +1857,13 @@ pub fn targeted(
         verdict: outcome.verdict,
         details: outcome.details,
         refreshed: outcome.refreshed,
-        server: dc.or(server),
+        server: domain_reads
+            .iter()
+            .find(|d| d.reached)
+            .and_then(|d| d.server.clone()),
         hosts: outcome.hosts_read,
         hosts_total: outcome.hosts,
+        domains: records,
     };
     record(dir, rec.clone()).map_err(|e| {
         failure(
@@ -1433,6 +1871,16 @@ pub fn targeted(
             format!("Retested, but the result couldn't be saved: {e}"),
         )
     })?;
+    // The domain controllers that answered, for the next retest.
+    let answered: Vec<(String, String)> = domain_reads
+        .iter()
+        .filter(|d| d.reached)
+        .filter_map(|d| {
+            let h = pathwarden_collect::server_host(d.server.as_deref()?)?;
+            Some((d.domain.clone(), h))
+        })
+        .collect();
+    remember_servers(ws, &answered);
     Ok(rec)
 }
 
@@ -1527,6 +1975,7 @@ mod tests {
                     server: None,
                     hosts: 0,
                     hosts_total: 0,
+                    domains: Vec::new(),
                 },
             )
             .unwrap();

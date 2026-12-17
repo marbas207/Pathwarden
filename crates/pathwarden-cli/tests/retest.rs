@@ -553,3 +553,154 @@ fn run_and_retest_read_the_settings_folders() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #20: `retest targeted` across a forest trust. `--server DOMAIN=HOST`
+/// names each domain's domain controller (as `collect --server` does),
+/// `--domain-user DOMAIN=USER` another account for one domain with its
+/// password from its own variable, and a retest whose domains can't be
+/// reached is "can't tell" (exit 3), never fixed.
+#[test]
+fn retest_targeted_across_a_forest_trust() {
+    let dir = scratch("trust");
+    let ws = dir.join("ws").to_string_lossy().into_owned();
+    let fixture = testdata("twoforest").to_string_lossy().into_owned();
+    let o = pw(
+        &dir,
+        &[
+            "run",
+            "-i",
+            &fixture,
+            "--save",
+            "--new-env",
+            "Lab",
+            "--workspace",
+            &ws,
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    // BOB@CONTOSO.LOCAL's GenericAll on CHILD_DA@NORTHWIND.LOCAL.
+    let fp = "PW-003-ae2442d746bf4fb7";
+    let targeted = |extra: &[&str], vars: &[(&str, &str)]| {
+        let mut c = Command::new(bin());
+        c.current_dir(&dir)
+            .env("NO_COLOR", "1")
+            .env_remove("PATHWARDEN_COLLECT_PASSWORD")
+            .env_remove("PATHWARDEN_COLLECT_PASSWORD_NORTHWIND_LOCAL");
+        for (k, v) in vars {
+            c.env(k, v);
+        }
+        c.args([
+            "retest",
+            "targeted",
+            "--finding",
+            fp,
+            "--env",
+            "Lab",
+            "--workspace",
+            &ws,
+        ])
+        .args(extra);
+        c.output().unwrap()
+    };
+    let err = |o: &Output| String::from_utf8_lossy(&o.stderr).into_owned();
+
+    let o = targeted(&["--server", "dc01.contoso.local"], &[]);
+    assert_eq!(o.status.code(), Some(2));
+    if err(&o).contains("no built-in collector") {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    // A plain HOST is for a finding in one domain.
+    assert!(
+        err(&o).contains("This finding is in 2 domains (contoso.local and northwind.local)"),
+        "{}",
+        err(&o)
+    );
+    for (args, says) in [
+        (
+            vec!["-s", "dc01.contoso.local", "-s", "dc02.contoso.local"],
+            "--server names a domain controller twice",
+        ),
+        (
+            vec!["--server", "northwind.local=dc 9"],
+            "--server northwind.local=dc 9: give the domain controller's name",
+        ),
+        (
+            vec![
+                "--server",
+                "northwind.local=dc1.northwind.local",
+                "--server",
+                "northwind.local=dc2.northwind.local",
+            ],
+            "--server names northwind.local's domain controller twice",
+        ),
+        (
+            vec!["--server", "elsewhere.local=dc01.elsewhere.local"],
+            "has no objects in elsewhere.local",
+        ),
+        (vec!["--domain-user", "northwind.local"], "give DOMAIN=USER"),
+        (
+            vec!["-d", "elsewhere.local"],
+            "This finding has no objects in elsewhere.local. Its domains are contoso.local \
+             and northwind.local.",
+        ),
+    ] {
+        let o = targeted(&args, &[]);
+        assert_eq!(o.status.code(), Some(2), "{args:?}");
+        assert!(err(&o).contains(says), "{args:?}: {}", err(&o));
+    }
+    // Another account for northwind.local: its password from its own
+    // variable, never the shared one.
+    let o = targeted(
+        &["--domain-user", "northwind.local=NORTHWIND\\svc", "--ldaps"],
+        &[("PATHWARDEN_COLLECT_PASSWORD", "Shared-Secret-20")],
+    );
+    assert_eq!(o.status.code(), Some(2));
+    assert!(
+        err(&o).contains("PATHWARDEN_COLLECT_PASSWORD_NORTHWIND_LOCAL"),
+        "{}",
+        err(&o)
+    );
+
+    // Nothing listening for either domain: can't tell, each named, and
+    // nothing recorded.
+    let o = targeted(
+        &[
+            "--server",
+            "contoso.local=127.0.0.1",
+            "--server",
+            "northwind.local=127.0.0.1",
+            "--user",
+            "svc",
+            "--domain-user",
+            "northwind.local=NORTHWIND\\svc",
+            "--ldaps",
+        ],
+        &[
+            ("PATHWARDEN_COLLECT_PASSWORD", "Shared-Secret-20"),
+            (
+                "PATHWARDEN_COLLECT_PASSWORD_NORTHWIND_LOCAL",
+                "Own-Secret-20",
+            ),
+        ],
+    );
+    let out = stdout(&o);
+    assert_eq!(o.status.code(), Some(3), "{out}{}", err(&o));
+    assert!(out.contains("CAN'T TELL"), "{out}");
+    assert!(
+        out.contains("contoso.local: couldn't reach 127.0.0.1"),
+        "{out}"
+    );
+    assert!(
+        out.contains("northwind.local: couldn't reach 127.0.0.1"),
+        "{out}"
+    );
+    for secret in ["Shared-Secret-20", "Own-Secret-20"] {
+        assert!(!out.contains(secret) && !err(&o).contains(secret));
+    }
+    let runs = dir.join("ws").join("runs");
+    for e in std::fs::read_dir(&runs).unwrap().flatten() {
+        assert!(!e.path().join("retests.json").exists());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
