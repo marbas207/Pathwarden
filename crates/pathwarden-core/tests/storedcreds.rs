@@ -1254,6 +1254,7 @@ fn both_read() -> HostReads {
         ],
         skipped: None,
         deleted: Vec::new(),
+        domains: Vec::new(),
     }
 }
 
@@ -1330,6 +1331,7 @@ fn a_stored_password_is_retested_on_the_computers_that_store_it() {
         reads: Vec::new(),
         skipped: Some(HOSTS_NEED_PASSWORD.into()),
         deleted: Vec::new(),
+        domains: Vec::new(),
     };
     let r = s
         .retest_with(&fp, &reread(&ids, &fixed("complete")), &none, NOW)
@@ -1346,6 +1348,7 @@ fn a_stored_password_is_retested_on_the_computers_that_store_it() {
         ],
         skipped: None,
         deleted: Vec::new(),
+        domains: Vec::new(),
     };
     let r = s
         .retest_with(&fp, &reread(&ids, &fixed("complete")), &switched, NOW)
@@ -1383,6 +1386,7 @@ fn a_stored_task_password_needs_the_tasks_read() {
             .collect(),
         skipped: None,
         deleted: Vec::new(),
+        domains: Vec::new(),
     };
     let clean = with_tasks_fixed(("complete", "complete"), ("complete", "complete"));
     let r = s

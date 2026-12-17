@@ -1407,6 +1407,7 @@ pub fn targeted(
                 reads: r.hosts,
                 skipped: skipped.map(str::to_string),
                 deleted: r.deleted,
+                domains: Vec::new(),
             };
             slice
                 .retest_with(&fingerprint, &fresh, &reads, analyze::now())

@@ -297,6 +297,85 @@ pub struct HostReads {
     /// answered noSuchObject, or returned the tombstone. Another object the
     /// search didn't return is not taken as deleted.
     pub deleted: Vec<String>,
+    /// Each domain the retest read, or tried to read, with its own domain
+    /// controller. Empty when not recorded: a domain then counts as read
+    /// when any of its objects was returned.
+    pub domains: Vec<DomainRead>,
+}
+
+/// One domain a retest read, or tried to: each domain is read from its own
+/// domain controller.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DomainRead {
+    /// Its DNS name, lower case.
+    pub domain: String,
+    /// The domain controller that answered, or the one asked when none did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    /// It was read: signed in and searched.
+    #[serde(default)]
+    pub reached: bool,
+    /// Why it wasn't read, in a sentence (or the collector's words).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+impl DomainRead {
+    /// The sentence for a domain that wasn't read, naming it and its
+    /// domain controller: "Couldn't reach fabrikam.local (dc01.fabrikam.local:
+    /// connection refused)."
+    pub fn not_read_words(&self) -> String {
+        let why = self
+            .why
+            .as_deref()
+            .map(|w| w.trim().trim_end_matches('.'))
+            .filter(|w| !w.is_empty());
+        match (&self.server, why) {
+            (Some(s), Some(w)) => format!("Couldn't reach {} ({s}: {w}).", self.domain),
+            (Some(s), None) => format!("Couldn't reach {} ({s}).", self.domain),
+            (None, Some(w)) => format!("Couldn't reach {} ({w}).", self.domain),
+            (None, None) => format!("Couldn't reach {}.", self.domain),
+        }
+    }
+
+    /// One short line per domain for a result: "fabrikam.local: couldn't reach
+    /// dc01.fabrikam.local" or "contoso.local: read".
+    pub fn line(&self) -> String {
+        if self.reached {
+            format!("{}: read", self.domain)
+        } else if let Some(s) = &self.server {
+            format!("{}: couldn't reach {s}", self.domain)
+        } else {
+            format!("{}: couldn't reach it", self.domain)
+        }
+    }
+}
+
+/// The objects of a finding in one domain, read from that domain's own
+/// domain controller ([`Slice::domains_of`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DomainGroup {
+    /// Its DNS name, lower case.
+    pub domain: String,
+    /// Its SID, when known: the parser reads the domain object.
+    pub sid: Option<String>,
+    /// The object IDs to re-read there.
+    pub ids: Vec<String>,
+    /// Distinguished names of the groups among them.
+    pub groups: Vec<String>,
+}
+
+/// The DNS name a distinguished name's `DC=` parts spell, lower case.
+fn dn_domain(dn: &str) -> String {
+    dn.split(',')
+        .filter_map(|p| {
+            let p = p.trim();
+            p.get(..3)
+                .filter(|k| k.eq_ignore_ascii_case("DC="))
+                .map(|_| p[3..].to_ascii_lowercase())
+        })
+        .collect::<Vec<_>>()
+        .join(".")
 }
 
 /// The sentence for computers that couldn't be read: `failed` of `total`,
@@ -631,6 +710,101 @@ impl Slice {
         }
     }
 
+    /// The domain of each object of the slice, by ID, lower case: its own
+    /// `domain`, else that of its domain's SID.
+    fn domain_names(&self) -> HashMap<&str, String> {
+        let by_sid: HashMap<&str, &str> = self
+            .nodes
+            .iter()
+            .filter(|n| n.kind == NodeKind::Domain)
+            .map(|n| (n.id.as_str(), n.name.as_str()))
+            .collect();
+        self.nodes
+            .iter()
+            .filter_map(|n| {
+                let name = n
+                    .domain
+                    .clone()
+                    .filter(|d| !d.is_empty())
+                    .or_else(|| (n.kind == NodeKind::Domain).then(|| n.name.clone()))
+                    .or_else(|| {
+                        let sid = n.domain_sid.clone().or_else(|| sid::domain_sid_of(&n.id))?;
+                        by_sid.get(sid.as_str()).map(|s| s.to_string())
+                    })?;
+                Some((n.id.as_str(), name.to_ascii_lowercase()))
+            })
+            .collect()
+    }
+
+    /// The domains a finding's objects are in, each with its objects: a
+    /// retest reads each domain from its own domain controller. Sorted by
+    /// name. An object whose domain isn't known goes with the domain that
+    /// has the most of them.
+    pub fn domains_of(&self, sf: &SliceFinding) -> Vec<DomainGroup> {
+        let names = self.domain_names();
+        let nodes: HashMap<&str, &Node> = self.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+        let mut by_name: std::collections::BTreeMap<String, DomainGroup> = Default::default();
+        let mut unknown = Vec::new();
+        for id in &sf.refresh {
+            let Some(d) = names.get(id.as_str()) else {
+                unknown.push(id.clone());
+                continue;
+            };
+            let g = by_name.entry(d.clone()).or_insert_with(|| DomainGroup {
+                domain: d.clone(),
+                ..DomainGroup::default()
+            });
+            g.ids.push(id.clone());
+            if g.sid.is_none() {
+                let n = nodes.get(id.as_str());
+                g.sid = n.and_then(|n| {
+                    n.domain_sid
+                        .clone()
+                        .or_else(|| (n.kind == NodeKind::Domain).then(|| n.id.clone()))
+                });
+            }
+        }
+        let mut groups: Vec<DomainGroup> = by_name.into_values().collect();
+        if !unknown.is_empty() {
+            match groups.iter_mut().max_by_key(|g| g.ids.len()) {
+                Some(g) => g.ids.extend(unknown),
+                None => groups.push(DomainGroup {
+                    ids: unknown,
+                    ..DomainGroup::default()
+                }),
+            }
+        }
+        for dn in &sf.groups {
+            let d = dn_domain(dn);
+            let i = groups.iter().position(|g| g.domain == d).unwrap_or(0);
+            if let Some(g) = groups.get_mut(i) {
+                g.groups.push(dn.clone());
+            }
+        }
+        groups
+    }
+
+    /// The domain of an object of the slice, lower case.
+    pub fn domain_of(&self, id: &str) -> Option<String> {
+        self.domain_names().remove(id)
+    }
+
+    /// Whether `domain` (a DNS name) is across a trust from the run's own
+    /// domains, as the run's trust data says: `Some("forest trust")` for a
+    /// forest trust, `Some("trust")` for another; `None` when the data
+    /// doesn't say.
+    pub fn trust_tag(&self, domain: &str) -> Option<&'static str> {
+        let t = self
+            .trusts
+            .iter()
+            .find(|t| t.target.eq_ignore_ascii_case(domain))?;
+        Some(if t.trust_type.eq_ignore_ascii_case("forest") {
+            "forest trust"
+        } else {
+            "trust"
+        })
+    }
+
     pub fn finding(&self, fingerprint: &str) -> Option<&SliceFinding> {
         self.findings
             .iter()
@@ -821,6 +995,7 @@ impl Slice {
             reads: Vec::new(),
             skipped: Some(HOSTS_NOT_READ.to_string()),
             deleted: Vec::new(),
+            domains: Vec::new(),
         };
         self.retest_with(fingerprint, fresh, &none, now)
     }
@@ -890,17 +1065,88 @@ impl Slice {
             }
         }
         merge.extra_stored = self.stored_by_old_name(fresh, &needed);
-        merge.deleted = hosts.deleted.iter().cloned().collect();
+
+        // Each domain the finding needs, and whether it was read. A domain
+        // not read proves nothing: "no such object" from a domain controller
+        // that doesn't hold it isn't a deletion, so its objects count as not
+        // returned, never as deleted, and the finding can't be fixed.
+        let returned = |id: &str| {
+            fresh
+                .lookup(id)
+                .is_some_and(|ix| !fresh.node(ix).placeholder)
+        };
+        let mut unread_domains: Vec<DomainRead> = Vec::new();
+        let mut unread_ids: HashSet<&str> = HashSet::new();
+        for g in self.domains_of(sf) {
+            let reported = hosts
+                .domains
+                .iter()
+                .find(|d| d.domain.eq_ignore_ascii_case(&g.domain));
+            let read = match reported {
+                Some(d) => d.reached,
+                // Not tried when others were (left out of the retest).
+                None if !hosts.domains.is_empty() => false,
+                // Not recorded: read when any of its objects came back.
+                None => g.ids.iter().any(|id| returned(id)),
+            };
+            if read {
+                continue;
+            }
+            unread_ids.extend(
+                sf.refresh
+                    .iter()
+                    .filter(|r| g.ids.contains(r))
+                    .map(String::as_str),
+            );
+            unread_domains.push(match reported {
+                Some(d) => d.clone(),
+                None => DomainRead {
+                    domain: g.domain.clone(),
+                    ..DomainRead::default()
+                },
+            });
+        }
+        merge.deleted = hosts
+            .deleted
+            .iter()
+            .filter(|id| !unread_ids.contains(id.as_str()))
+            .cloned()
+            .collect();
+        // What to say of the domains not read.
+        let not_read_words = |legacy: bool| -> Vec<String> {
+            unread_domains
+                .iter()
+                .map(|d| {
+                    let tried = hosts.domains.iter().any(|r| r.domain == d.domain);
+                    if tried {
+                        d.not_read_words()
+                    } else if legacy {
+                        format!(
+                            "None of this finding's objects in {} were found in the directory. \
+                             Is this its domain controller, and can this account read it?",
+                            d.domain
+                        )
+                    } else {
+                        format!("{} wasn't read, so it can't be checked.", d.domain)
+                    }
+                })
+                .collect()
+        };
 
         let merged = self.merged_with(fresh, &refresh, &merge);
         if merged.found == 0 && merged.missing.is_empty() {
-            return Ok(TargetedOutcome {
-                verdict: Verdict::CantTell,
-                details: vec![
+            let details = if hosts.domains.is_empty() && unread_domains.len() <= 1 {
+                vec![
                     "None of this finding's objects were found in the directory. Is this the \
                      right domain, and can this account read it?"
                         .into(),
-                ],
+                ]
+            } else {
+                not_read_words(true)
+            };
+            return Ok(TargetedOutcome {
+                verdict: Verdict::CantTell,
+                details,
                 refreshed: 0,
                 missing: merged.missing,
                 hidden: merged.hidden,
@@ -909,6 +1155,22 @@ impl Slice {
                 hosts: needed.len(),
             });
         }
+        // Objects of a domain not read are said by their domain, not one
+        // by one.
+        let hidden_read: Vec<String> = {
+            let unread_names: HashSet<&str> = self
+                .nodes
+                .iter()
+                .filter(|n| unread_ids.contains(n.id.as_str()))
+                .map(|n| n.name.as_str())
+                .collect();
+            merged
+                .hidden
+                .iter()
+                .filter(|h| !unread_names.contains(h.as_str()))
+                .cloned()
+                .collect()
+        };
         let settings = RuleSettings {
             now,
             ..RuleSettings::default()
@@ -945,12 +1207,17 @@ impl Slice {
             }
             still = evaluate(&self.merged_with(fresh, &refresh, &without).graph);
             if still.is_none() {
-                let mut words = hidden_words(&merged.hidden);
+                let mut words = not_read_words(false);
+                words.extend(hidden_words(&hidden_read));
                 if !unread.is_empty() {
                     words.extend(unread_words(&unread, needed.len(), hosts));
                 }
                 cant_tell = Some(words);
             }
+        }
+        // Fixed only when every domain it needs was read.
+        if still.is_none() && cant_tell.is_none() && !unread_domains.is_empty() {
+            cant_tell = Some(not_read_words(false));
         }
         let mut details = Vec::new();
         let verdict = match (&still, cant_tell) {
@@ -1226,10 +1493,18 @@ mod tests {
     /// The fixture's objects with `ids`, each changed by `edit`, as the
     /// re-read collection.
     fn reread(ids: &[String], edit: impl Fn(&mut serde_json::Value)) -> AdGraph {
+        reread_from(&forest(), ids, edit)
+    }
+
+    /// [`reread`] from the fixture in `dir`.
+    fn reread_from(
+        dir: &std::path::Path,
+        ids: &[String],
+        edit: impl Fn(&mut serde_json::Value),
+    ) -> AdGraph {
         let mut ing = Ingestor::new();
         for file in ["users", "computers", "groups", "domains", "gpos", "ous"] {
-            let text =
-                std::fs::read_to_string(forest().join(format!("contoso_{file}.json"))).unwrap();
+            let text = std::fs::read_to_string(dir.join(format!("contoso_{file}.json"))).unwrap();
             let mut doc: serde_json::Value = serde_json::from_str(&text).unwrap();
             let data = doc["data"].as_array_mut().unwrap();
             data.retain(|o| {
@@ -1337,6 +1612,7 @@ mod tests {
             reads: Vec::new(),
             skipped: Some(HOSTS_NOT_READ.into()),
             deleted: ids.clone(),
+            domains: Vec::new(),
         };
         let r = s.retest_with(&f, &fresh, &wrong_dc, NOW).unwrap();
         eprintln!("#20 verdict today: {:?} {:?}", r.verdict, r.details);
@@ -1372,6 +1648,7 @@ mod tests {
             reads: Vec::new(),
             skipped: Some(HOSTS_NOT_READ.into()),
             deleted: vec![SVC_SYNC.into()],
+            domains: Vec::new(),
         };
         let r = s.retest_with(&f, &gone, &proven, NOW).unwrap();
         assert_eq!(r.verdict, Verdict::Fixed);
@@ -1501,6 +1778,7 @@ mod tests {
             }],
             skipped: None,
             deleted: Vec::new(),
+            domains: Vec::new(),
         }
     }
 
@@ -1580,6 +1858,7 @@ mod tests {
                     reads: Vec::new(),
                     skipped: Some(HOSTS_NEED_PASSWORD.into()),
                     deleted: Vec::new(),
+                    domains: Vec::new(),
                 },
                 NOW,
             )
@@ -1654,6 +1933,208 @@ mod tests {
             hosts_not_read(2, 3, true),
             "2 of 3 computers on its path couldn't be reached, so it can't be checked."
         );
+    }
+
+    fn two_forests() -> std::path::PathBuf {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/twoforest")
+    }
+
+    const BOB: &str = "S-1-5-21-1000-1000-1000-1104";
+    const NORTHWIND: &str = "northwind.local";
+
+    /// The two-forest fixture's slice, and its finding across the forest
+    /// trust: BOB@CONTOSO.LOCAL's GenericAll on CHILD_DA@NORTHWIND.LOCAL.
+    fn across_the_trust() -> (Slice, String) {
+        let a =
+            crate::analyze::run(&[two_forests()], &Default::default(), &[], &mut |_| {}).unwrap();
+        let s = Slice::build(&a.graph, &a.stats.trusts, &a.findings);
+        let s: Slice = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        let fp = s
+            .findings
+            .iter()
+            .find(|f| {
+                f.rule == "PW-003"
+                    && f.refresh.iter().any(|r| r == BOB)
+                    && f.refresh.iter().any(|r| r == CHILD_DA)
+                    && s.hosts_of(f).is_empty()
+            })
+            .unwrap_or_else(|| panic!("no finding across the trust: {:#?}", s.findings))
+            .fingerprint
+            .clone();
+        (s, fp)
+    }
+
+    fn read(domain: &str) -> DomainRead {
+        DomainRead {
+            domain: domain.into(),
+            server: Some(format!("dc01.{domain}")),
+            reached: true,
+            why: None,
+        }
+    }
+
+    fn reads_of(domains: Vec<DomainRead>) -> HostReads {
+        HostReads {
+            skipped: Some(HOSTS_NOT_READ.into()),
+            domains,
+            ..HostReads::default()
+        }
+    }
+
+    /// BOB's (and CAROL's) GenericAll on CHILD_DA taken away.
+    fn bob_removed(o: &mut serde_json::Value) {
+        if o["ObjectIdentifier"] == CHILD_DA {
+            if let Some(aces) = o["Aces"].as_array_mut() {
+                aces.retain(|a| a["PrincipalSID"] != BOB && a["PrincipalSID"] != CAROL);
+            }
+        }
+    }
+
+    #[test]
+    fn a_finding_across_a_forest_trust_is_grouped_by_domain() {
+        let (s, fp) = across_the_trust();
+        let sf = s.finding(&fp).unwrap();
+        let groups = s.domains_of(sf);
+        let names: Vec<&str> = groups.iter().map(|g| g.domain.as_str()).collect();
+        assert_eq!(names, ["contoso.local", NORTHWIND], "{groups:#?}");
+        assert!(groups[0].ids.iter().any(|i| i == BOB));
+        assert!(groups[1].ids.iter().any(|i| i == CHILD_DA));
+        assert_eq!(groups[1].sid.as_deref(), Some(CHILD));
+        // Every SID in its own domain's group.
+        assert!(groups.iter().all(|g| g.ids.iter().all(|i| {
+            let prefix = if g.domain == NORTHWIND {
+                CHILD
+            } else {
+                "S-1-5-21-1000-1000-1000"
+            };
+            !i.starts_with("S-1-5-21-") || i.starts_with(prefix)
+        })));
+        assert_eq!(
+            groups.iter().map(|g| g.ids.len()).sum::<usize>(),
+            sf.refresh.len()
+        );
+        assert_eq!(s.trust_tag(NORTHWIND), Some("forest trust"));
+        assert_eq!(s.trust_tag("fabrikam.com"), Some("trust"));
+        assert_eq!(s.trust_tag("elsewhere.local"), None);
+    }
+
+    #[test]
+    fn across_a_trust_both_domains_read_decide() {
+        let (s, fp) = across_the_trust();
+        let ids = refresh_of(&s, &fp);
+        let both = reads_of(vec![read("contoso.local"), read(NORTHWIND)]);
+
+        // Unchanged in both: still open.
+        let same = reread_from(&two_forests(), &ids, |_| {});
+        let r = s.retest_with(&fp, &same, &both, NOW).unwrap();
+        assert_eq!(r.verdict, Verdict::StillOpen, "{r:?}");
+
+        // The grant gone, both read: fixed.
+        let gone = reread_from(&two_forests(), &ids, bob_removed);
+        let r = s.retest_with(&fp, &gone, &both, NOW).unwrap();
+        assert_eq!(r.verdict, Verdict::Fixed, "{r:?}");
+    }
+
+    /// The foreign domain's objects not read: never fixed, whatever the
+    /// run's own domain controller says of them.
+    #[test]
+    fn across_a_trust_a_domain_not_read_is_cant_tell() {
+        let (s, fp) = across_the_trust();
+        let ids = refresh_of(&s, &fp);
+        let home: Vec<String> = ids
+            .iter()
+            .filter(|i| !i.starts_with(CHILD))
+            .cloned()
+            .collect();
+        let foreign: Vec<String> = ids
+            .iter()
+            .filter(|i| i.starts_with(CHILD))
+            .cloned()
+            .collect();
+        assert!(!home.is_empty() && !foreign.is_empty());
+
+        // Only contoso read; northwind's domain controller didn't answer.
+        let fresh = reread_from(&two_forests(), &home, |_| {});
+        let down = DomainRead {
+            domain: NORTHWIND.into(),
+            server: Some("dc01.northwind.local".into()),
+            reached: false,
+            why: Some("connection refused".into()),
+        };
+        let mut reads = reads_of(vec![read("contoso.local"), down]);
+        // Even with "no such object" for northwind's objects.
+        reads.deleted = foreign.clone();
+        let r = s.retest_with(&fp, &fresh, &reads, NOW).unwrap();
+        assert_eq!(r.verdict, Verdict::CantTell, "{r:?}");
+        assert!(r.missing.is_empty(), "{r:?}");
+        assert!(
+            r.details.iter().any(|d| d
+                == "Couldn't reach northwind.local (dc01.northwind.local: connection refused)."),
+            "{r:?}"
+        );
+
+        // The grant gone from what was read, but northwind not read: the
+        // grant is on CHILD_DA, so still can't tell.
+        let gone = reread_from(&two_forests(), &home, bob_removed);
+        let r = s.retest_with(&fp, &gone, &reads, NOW).unwrap();
+        assert_eq!(r.verdict, Verdict::CantTell, "{r:?}");
+
+        // Left out of the retest (only contoso asked for): can't tell.
+        let only = reads_of(vec![read("contoso.local")]);
+        let r = s.retest_with(&fp, &fresh, &only, NOW).unwrap();
+        assert_eq!(r.verdict, Verdict::CantTell, "{r:?}");
+        assert!(
+            r.details
+                .iter()
+                .any(|d| d == "northwind.local wasn't read, so it can't be checked."),
+            "{r:?}"
+        );
+
+        // Neither reached: can't tell, each named.
+        let none = reads_of(vec![
+            DomainRead {
+                reached: false,
+                why: Some("no answer".into()),
+                ..read("contoso.local")
+            },
+            DomainRead {
+                reached: false,
+                why: None,
+                server: None,
+                ..read(NORTHWIND)
+            },
+        ]);
+        let r = s
+            .retest_with(&fp, &reread(&[], |_| {}), &none, NOW)
+            .unwrap();
+        assert_eq!(r.verdict, Verdict::CantTell, "{r:?}");
+        assert_eq!(
+            r.details,
+            [
+                "Couldn't reach contoso.local (dc01.contoso.local: no answer).",
+                "Couldn't reach northwind.local."
+            ]
+        );
+    }
+
+    #[test]
+    fn domain_lines() {
+        let d = DomainRead {
+            domain: "fabrikam.local".into(),
+            server: Some("dc01.fabrikam.local".into()),
+            reached: false,
+            why: Some("connection refused.".into()),
+        };
+        assert_eq!(d.line(), "fabrikam.local: couldn't reach dc01.fabrikam.local");
+        assert_eq!(
+            d.not_read_words(),
+            "Couldn't reach fabrikam.local (dc01.fabrikam.local: connection refused)."
+        );
+        assert_eq!(
+            read("contoso.local").line(),
+            "contoso.local: read"
+        );
+        assert_eq!(dn_domain("CN=X,OU=Y,DC=Fabrikam,DC=local"), "fabrikam.local");
     }
 
     #[test]
