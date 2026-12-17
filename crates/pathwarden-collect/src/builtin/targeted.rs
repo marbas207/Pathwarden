@@ -7,9 +7,17 @@
 //!
 //! An object asked for that the search didn't return is looked up on its
 //! own, by `<SID=...>` or `<GUID=...>` with the show-deleted control: it
-//! counts as deleted only when the directory answers noSuchObject or with
-//! its tombstone ([`Refreshed::deleted`]). Otherwise it may be hidden from
-//! this account, and the retest can't call it gone.
+//! counts as deleted only when the directory answers with its tombstone, or
+//! with noSuchObject from a domain controller of the object's own domain
+//! ([`DcHome::holds`], [`Refreshed::deleted`]). A domain controller of
+//! another domain or forest answers noSuchObject for everything it doesn't
+//! hold (#20). Otherwise it may be hidden from this account, and the retest
+//! can't call it gone.
+//!
+//! With no domain controller named and `locate_dc` set (a retest reads each
+//! domain of a finding from its own), one is found by its full name first,
+//! as for a run's trusted domains, so Kerberos and the LDAPS certificate
+//! check get a name, not an address.
 //!
 //! With computers to read ([`crate::RefreshTarget::hosts`]), only those
 //! computers are contacted after the objects: the sessions
@@ -136,7 +144,9 @@ pub(crate) fn run(
     } else {
         CollectionMethod::All
     };
-    let job = job_for(req, method.clone()).map_err(anyhow::Error::msg)?;
+    let mut job = job_for(req, method.clone()).map_err(anyhow::Error::msg)?;
+    // None found: the domain's name, as before.
+    let _ = super::locate_dc(&mut job, req, &mut crate::locate::find_dc_here, &mut |_| {});
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -172,6 +182,17 @@ pub(crate) fn run(
                 .domain
                 .clone()
                 .unwrap_or_else(|| domain_dn(&job.domain));
+            // Which domain this domain controller holds: "no such object"
+            // is a deletion only from a domain controller of the object's
+            // own domain.
+            let home = DcHome {
+                sid: match &contexts.domain {
+                    Some(nc) => dc_domain_sid(&mut ldap, nc).await,
+                    None => None,
+                },
+                nc: contexts.domain.clone(),
+                wanted_nc: domain_dn(&job.domain),
+            };
             // The forest's NetBIOS names, for the accounts the computers
             // store (`DOMAIN\user`).
             let netbios = match (&contexts.configuration, stored_wanted) {
@@ -184,7 +205,7 @@ pub(crate) fn run(
                 until: started + HOSTS_TIMEOUT - WRITE_MARGIN,
             };
             let r = match reader {
-                None => match read_objects(&mut ldap, &options, &domain_nc, ids).await {
+                None => match read_objects(&mut ldap, &options, &domain_nc, ids, &home).await {
                     Ok((ad, deleted)) => rusthound_ce::make_result(&options, ad)
                         .map(|_| (Vec::new(), deleted))
                         .map_err(|e| format!("cannot write the collection: {e}")),
@@ -199,7 +220,10 @@ pub(crate) fn run(
                         deadline: started + HOSTS_TIMEOUT - WRITE_MARGIN,
                         kerberos_only: !job.allow_ntlm,
                     };
-                    with_hosts(&mut ldap, &options, source, &domain_nc, ids, hosts, stored).await
+                    with_hosts(
+                        &mut ldap, &options, source, &domain_nc, ids, &home, hosts, stored,
+                    )
+                    .await
                 }
                 Some(_) => {
                     let answer = who_am_i_answer(&mut ldap).await;
@@ -242,6 +266,7 @@ pub(crate) fn run(
                                 HostSource::Smb(&smb),
                                 &domain_nc,
                                 ids,
+                                &home,
                                 hosts,
                                 stored,
                             )
@@ -321,6 +346,7 @@ async fn read_objects(
     options: &rusthound_ce::args::Options,
     domain_nc: &str,
     ids: &[String],
+    home: &DcHome,
 ) -> Result<(rusthound_ce::api::ADResults, Vec<String>), String> {
     // Progress goes nowhere: a retest shows only its result. A search cut
     // short is an error, never a line in a log nobody reads.
@@ -346,7 +372,7 @@ async fn read_objects(
     let missing = not_returned(ids, &entries);
     let mut deleted = Vec::new();
     for id in missing.into_iter().take(MAX_LOOKUPS) {
-        if lookup(ldap, id).await == Lookup::Deleted {
+        if lookup(ldap, id, home.holds(id)).await == Lookup::Deleted {
             deleted.push(id.clone());
         }
     }
@@ -395,9 +421,74 @@ pub(crate) enum Lookup {
     Unknown,
 }
 
+/// Which domain the domain controller a re-read signed in to holds, and
+/// the domain the re-read is for.
+pub(crate) struct DcHome {
+    /// Its `defaultNamingContext`, as the RootDSE says.
+    pub nc: Option<String>,
+    /// That naming context's `objectSid`: the domain's SID.
+    pub sid: Option<String>,
+    /// The distinguished name of the domain asked for.
+    pub wanted_nc: String,
+}
+
+/// A distinguished name compared as AD does: case and spaces after commas
+/// ignored.
+fn same_dn(a: &str, b: &str) -> bool {
+    let norm = |s: &str| {
+        s.split(',')
+            .map(|p| p.trim().to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    norm(a) == norm(b)
+}
+
+impl DcHome {
+    /// Whether this domain controller holds `id`'s domain, so that its
+    /// "no such object" says the object was deleted. A SID: its domain
+    /// part is the domain controller's domain SID. A GUID says no domain:
+    /// the domain controller's domain is the one asked for. Not known
+    /// (the RootDSE or the domain's SID couldn't be read): no.
+    pub fn holds(&self, id: &str) -> bool {
+        let id = id.trim();
+        if id.starts_with("S-") {
+            let Some(dc) = self.sid.as_deref() else {
+                return false;
+            };
+            let domain = pathwarden_core::sid::domain_sid_of(id);
+            return id.eq_ignore_ascii_case(dc)
+                || domain.is_some_and(|d| d.eq_ignore_ascii_case(dc));
+        }
+        self.nc
+            .as_deref()
+            .is_some_and(|nc| same_dn(nc, &self.wanted_nc))
+    }
+}
+
+/// The `objectSid` of the domain naming context `nc`: the domain's SID.
+async fn dc_domain_sid(ldap: &mut ldap3::Ldap, nc: &str) -> Option<String> {
+    let search = async {
+        ldap.search(nc, ldap3::Scope::Base, "(objectClass=*)", vec!["objectSid"])
+            .await
+    };
+    let ldap3::SearchResult(entries, _) =
+        super::or_stalled(Duration::from_secs(30), "reading the domain's SID", search)
+            .await
+            .ok()?;
+    let entry = ldap3::SearchEntry::construct(entries.into_iter().next()?);
+    let sid = entry
+        .bin_attrs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("objectSid"))
+        .and_then(|(_, v)| v.first())?;
+    crate::refresh::sid_string(sid)
+}
+
 /// Looks up `id` (a SID or a GUID) by `<SID=...>` or `<GUID=...>`, Base
-/// scope, with the show-deleted control.
-async fn lookup(ldap: &mut ldap3::Ldap, id: &str) -> Lookup {
+/// scope, with the show-deleted control. `holds`: the domain controller
+/// holds `id`'s domain ([`DcHome::holds`]).
+async fn lookup(ldap: &mut ldap3::Ldap, id: &str, holds: bool) -> Lookup {
     let id = id.trim();
     let dn = if id.starts_with("S-") {
         format!("<SID={id}>")
@@ -418,6 +509,7 @@ async fn lookup(ldap: &mut ldap3::Ldap, id: &str) -> Lookup {
     match super::or_stalled(Duration::from_secs(30), &what, search).await {
         Ok(ldap3::SearchResult(entries, res)) => lookup_answer(
             res.rc,
+            holds,
             entries
                 .into_iter()
                 .next()
@@ -428,11 +520,15 @@ async fn lookup(ldap: &mut ldap3::Ldap, id: &str) -> Lookup {
     }
 }
 
-/// [`Lookup`] from a lookup's result code and entry.
-pub(crate) fn lookup_answer(rc: u32, entry: Option<&ldap3::SearchEntry>) -> Lookup {
+/// [`Lookup`] from a lookup's result code and entry. noSuchObject is a
+/// deletion only when the domain controller `holds` the object's domain:
+/// one of another domain or forest answers it for every object it doesn't
+/// hold.
+pub(crate) fn lookup_answer(rc: u32, holds: bool, entry: Option<&ldap3::SearchEntry>) -> Lookup {
     const NO_SUCH_OBJECT: u32 = 32;
     match (rc, entry) {
-        (NO_SUCH_OBJECT, _) => Lookup::Deleted,
+        (NO_SUCH_OBJECT, _) if holds => Lookup::Deleted,
+        (NO_SUCH_OBJECT, _) => Lookup::Unknown,
         (0, Some(e)) => {
             let tombstone = e.attrs.iter().any(|(k, v)| {
                 k.eq_ignore_ascii_case("isDeleted")
@@ -454,17 +550,19 @@ pub(crate) fn lookup_answer(rc: u32, entry: Option<&ldap3::SearchEntry>) -> Look
 /// was read of each of those computers (one per entry of `hosts`; a
 /// computer the directory doesn't have is not read), and the objects of
 /// `ids` the directory says are deleted ([`read_objects`]).
+#[allow(clippy::too_many_arguments)]
 async fn with_hosts(
     ldap: &mut ldap3::Ldap,
     options: &rusthound_ce::args::Options,
     source: HostSource<'_>,
     domain_nc: &str,
     ids: &[String],
+    home: &DcHome,
     wanted: &[SliceHost],
     stored: StoredPlan,
 ) -> Result<(Vec<HostRead>, Vec<String>), String> {
     let (tx, _rx) = mpsc::channel::<Msg>();
-    let (mut ad, deleted) = read_objects(ldap, options, domain_nc, ids).await?;
+    let (mut ad, deleted) = read_objects(ldap, options, domain_nc, ids, home).await?;
     // Every computer read stays "not contacted" but those asked for.
     hosts::mark_sessions_not_collected(&mut ad.computers, hosts::NOT_CONTACTED);
     let want: HashMap<&str, &SliceHost> = wanted.iter().map(|h| (h.id.as_str(), h)).collect();
@@ -1350,7 +1448,7 @@ mod tests {
 
 #[cfg(test)]
 mod lookup_tests {
-    use super::{lookup_answer, not_returned, Lookup};
+    use super::{lookup_answer, not_returned, DcHome, Lookup};
     use rusthound_ce::transport::ldap::LdapSearchEntry;
 
     fn entry(attrs: &[(&str, &str)]) -> ldap3::SearchEntry {
@@ -1364,21 +1462,67 @@ mod lookup_tests {
         }
     }
 
-    /// Only noSuchObject or a tombstone says an object is
-    /// deleted; one there (hidden from the search) or a failed lookup
-    /// says nothing.
+    /// Only noSuchObject from a domain controller of the object's own
+    /// domain, or a tombstone, says an object is deleted; one there (hidden
+    /// from the search) or a failed lookup says nothing.
     #[test]
     fn only_no_such_object_or_a_tombstone_is_deleted() {
-        assert_eq!(lookup_answer(32, None), Lookup::Deleted);
+        assert_eq!(lookup_answer(32, true, None), Lookup::Deleted);
         let tomb = entry(&[("isDeleted", "TRUE")]);
-        assert_eq!(lookup_answer(0, Some(&tomb)), Lookup::Deleted);
-        assert_eq!(lookup_answer(0, Some(&entry(&[]))), Lookup::There);
+        assert_eq!(lookup_answer(0, true, Some(&tomb)), Lookup::Deleted);
+        assert_eq!(lookup_answer(0, true, Some(&entry(&[]))), Lookup::There);
         let live = entry(&[("isDeleted", "FALSE")]);
-        assert_eq!(lookup_answer(0, Some(&live)), Lookup::There);
+        assert_eq!(lookup_answer(0, true, Some(&live)), Lookup::There);
         // insufficientAccessRights, unwillingToPerform, nothing returned.
-        assert_eq!(lookup_answer(50, None), Lookup::Unknown);
-        assert_eq!(lookup_answer(53, None), Lookup::Unknown);
-        assert_eq!(lookup_answer(0, None), Lookup::Unknown);
+        assert_eq!(lookup_answer(50, true, None), Lookup::Unknown);
+        assert_eq!(lookup_answer(53, true, None), Lookup::Unknown);
+        assert_eq!(lookup_answer(0, true, None), Lookup::Unknown);
+    }
+
+    /// #20: a domain controller of another domain or forest answers
+    /// noSuchObject for every object it doesn't hold. That says nothing.
+    #[test]
+    fn no_such_object_from_another_domain_is_unknown() {
+        assert_eq!(lookup_answer(32, false, None), Lookup::Unknown);
+        // A tombstone is the object's own: deleted wherever it is found.
+        let tomb = entry(&[("isDeleted", "TRUE")]);
+        assert_eq!(lookup_answer(0, false, Some(&tomb)), Lookup::Deleted);
+
+        // kingslanding holds sevenkingdoms.local.
+        let kingslanding = DcHome {
+            nc: Some("DC=sevenkingdoms,DC=local".into()),
+            sid: Some("S-1-5-21-1-2-3".into()),
+            wanted_nc: "DC=sevenkingdoms,DC=local".into(),
+        };
+        assert!(kingslanding.holds("S-1-5-21-1-2-3-1104"));
+        assert!(kingslanding.holds("S-1-5-21-1-2-3"));
+        assert!(kingslanding.holds("2B9A4F6C-0E2A-4B8D-9E55-1C2D3E4F5A6B"));
+        // essos.local's objects: not its to say.
+        assert!(!kingslanding.holds("S-1-5-21-7-8-9-1104"));
+        assert!(!kingslanding.holds("S-1-5-21-7-8-9"));
+        assert!(!kingslanding.holds("S-1-5-21-1-2-33-1104"));
+        // Asked for essos.local, answered by kingslanding: no GUID either.
+        let wrong = DcHome {
+            wanted_nc: "DC=essos,DC=local".into(),
+            ..kingslanding
+        };
+        assert!(!wrong.holds("2B9A4F6C-0E2A-4B8D-9E55-1C2D3E4F5A6B"));
+        assert!(wrong.holds("S-1-5-21-1-2-3-1104"));
+        // The domain controller's domain unknown: nothing is a deletion.
+        let unknown = DcHome {
+            nc: None,
+            sid: None,
+            wanted_nc: "DC=essos,DC=local".into(),
+        };
+        assert!(!unknown.holds("S-1-5-21-7-8-9-1104"));
+        assert!(!unknown.holds("2B9A4F6C-0E2A-4B8D-9E55-1C2D3E4F5A6B"));
+        // Case and spaces don't matter in a DN.
+        let spaced = DcHome {
+            nc: Some("DC=Essos, DC=LOCAL".into()),
+            sid: None,
+            wanted_nc: "DC=essos,DC=local".into(),
+        };
+        assert!(spaced.holds("2B9A4F6C-0E2A-4B8D-9E55-1C2D3E4F5A6B"));
     }
 
     #[test]
