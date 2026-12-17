@@ -30,13 +30,13 @@ fn span(days: i64) -> Vec<u8> {
 }
 
 /// `ms-Mcs-AdmPwd`'s `schemaIDGUID` in the fake schema.
-const LAPS_GUID: [u8; 16] = [
+pub(super) const LAPS_GUID: [u8; 16] = [
     0x42, 0x10, 0x5e, 0x81, 0x6e, 0xa6, 0x4b, 0x4b, 0x9a, 0x6f, 0x1c, 0x2d, 0x3e, 0x4f, 0x50, 0x61,
 ];
 
 /// A self-relative security descriptor: `owner`, and a DACL with one
 /// object ACE allowing `who` `mask` on the property or right `object`.
-fn sd_object(owner: &[u32], who: &[u32], mask: u32, object: [u8; 16]) -> Vec<u8> {
+pub(super) fn sd_object(owner: &[u32], who: &[u32], mask: u32, object: [u8; 16]) -> Vec<u8> {
     let owner = sid_bytes(owner);
     let who = sid_bytes(who);
     let mut ace = vec![0x05, 0]; // ACCESS_ALLOWED_OBJECT, no flags

@@ -389,11 +389,20 @@ async fn read_objects(
             deleted.push(id.clone());
         }
     }
+    let ad = parse_reread(options, entries)?;
+    Ok((ad, deleted))
+}
+
+/// Parses what a re-read returned as a collection does.
+pub(crate) fn parse_reread(
+    options: &rusthound_ce::args::Options,
+    entries: Vec<rusthound_ce::transport::ldap::LdapSearchEntry>,
+) -> Result<rusthound_ce::api::ADResults, String> {
     let mut ad = rusthound_ce::api::parse_result_type_from_source(options, entries, None)
         .map_err(|e| format!("re-reading the objects failed: {e}"))?;
     checker::check_all(options, &mut ad)
         .map_err(|e| format!("re-reading the objects failed: {e}"))?;
-    Ok((ad, deleted))
+    Ok(ad)
 }
 
 /// Of `ids` (SIDs or GUIDs), those no entry has as its `objectSid` or
@@ -1577,5 +1586,122 @@ mod lookup_tests {
             .map(|s| s.to_string())
             .collect();
         assert_eq!(not_returned(&ids, &[returned]), [&ids[2]]);
+    }
+}
+
+/// #22: a targeted re-read reproduces the rights that rest on an
+/// attribute's schema GUID (ReadLAPSPassword) as a full collection does.
+#[cfg(test)]
+mod laps_tests {
+    use super::super::attributes_tests::{sd_object, LAPS_GUID};
+    use super::super::tests::entry;
+    use super::*;
+    use rusthound_ce::transport::ldap::LdapSearchEntry;
+
+    const CONFIG: &str = "CN=Configuration,DC=contoso,DC=local";
+    /// The computer's SID; User0 (…-2000) may read its LAPS password.
+    const WS01: &[u32] = &[1, 2, 3, 1101];
+    const READER: &str = "S-1-5-21-1-2-3-2000";
+
+    /// The forest's `ms-Mcs-AdmPwd`, as its schema has it: the legacy
+    /// LAPS schema extension gives it a GUID of its own in each forest.
+    fn laps_attribute() -> LdapSearchEntry {
+        let mut e = entry(
+            &format!("CN=ms-Mcs-AdmPwd,CN=Schema,{CONFIG}"),
+            &["top", "attributeSchema"],
+            &[
+                ("name", "ms-Mcs-AdmPwd"),
+                ("lDAPDisplayName", "ms-Mcs-AdmPwd"),
+            ],
+            &[],
+            &[1, 2, 3, 8200],
+        );
+        e.bin_attrs
+            .insert("schemaIDGUID".into(), vec![LAPS_GUID.to_vec()]);
+        e
+    }
+
+    /// A computer with LAPS whose ACL lets User0 read the LAPS password,
+    /// as the targeted search returns it (no LAPS password value).
+    fn ws01(laps: bool, granted: bool) -> LdapSearchEntry {
+        let mut e = entry(
+            "CN=WS01,CN=Computers,DC=contoso,DC=local",
+            &["top", "person", "organizationalPerson", "user", "computer"],
+            &[
+                ("name", "WS01"),
+                ("sAMAccountName", "WS01$"),
+                ("dNSHostName", "ws01.contoso.local"),
+                ("userAccountControl", "4096"),
+                ("primaryGroupID", "515"),
+            ],
+            &[],
+            WS01,
+        );
+        if laps {
+            e.attrs.insert(
+                "ms-Mcs-AdmPwdExpirationTime".into(),
+                vec!["134100000000000000".into()],
+            );
+        }
+        let reader = if granted { 2000 } else { 2001 };
+        e.bin_attrs.insert(
+            "nTSecurityDescriptor".into(),
+            vec![sd_object(
+                &[1, 2, 3, 512],
+                &[1, 2, 3, reader],
+                0x110,
+                LAPS_GUID,
+            )],
+        );
+        e
+    }
+
+    fn options() -> rusthound_ce::args::Options {
+        let out = std::env::temp_dir().join(format!("pw-laps-reread-{}", std::process::id()));
+        base_options(
+            "contoso.local",
+            &out,
+            CollectionMethod::LdapOnly,
+            "dc01.contoso.local".into(),
+            false,
+        )
+    }
+
+    /// The rights on the computer each principal holds, by name.
+    fn rights(ad: &rusthound_ce::api::ADResults) -> Vec<(String, String)> {
+        let c = serde_json::to_value(&ad.computers[0]).unwrap();
+        c["Aces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| {
+                (
+                    a["PrincipalSID"].as_str().unwrap_or_default().to_string(),
+                    a["RightName"].as_str().unwrap_or_default().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    fn reads_laps(ad: &rusthound_ce::api::ADResults) -> bool {
+        rights(ad)
+            .iter()
+            .any(|(who, right)| who == READER && right == "ReadLAPSPassword")
+    }
+
+    /// A full collection reads the schema with everything else: the right
+    /// is there.
+    #[test]
+    fn a_full_read_has_read_laps_password() {
+        let ad = parse_reread(&options(), vec![laps_attribute(), ws01(true, true)]).unwrap();
+        assert!(reads_laps(&ad), "{:?}", rights(&ad));
+    }
+
+    /// The targeted search returns the computer alone (its filter is the
+    /// objects' SIDs): the right must still be there.
+    #[test]
+    fn a_targeted_reread_keeps_read_laps_password() {
+        let ad = parse_reread(&options(), vec![ws01(true, true)]).unwrap();
+        assert!(reads_laps(&ad), "{:?}", rights(&ad));
     }
 }
