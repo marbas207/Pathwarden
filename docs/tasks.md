@@ -201,6 +201,11 @@ pathwarden config rules set --severity PW-002=critical --env Demo
    **Cancel**.
 4. Click **Save Tier Zero**, then **Re-analyze with current settings** to
    see the paths and findings with it now. Nothing is collected again.
+   Re-analyzing reads the collection files again, so it needs them on this
+   computer. Pathwarden keeps the latest run's collection from 1.0.0-rc.5
+   on. A run analyzed with an earlier release, or loaded from the run
+   history, has none: the app says the collection is gone, and you collect
+   again or analyze the same files again instead.
 
 ### On the command line
 

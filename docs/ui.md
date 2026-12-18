@@ -100,6 +100,11 @@ After a save, **Re-analyze with current settings** analyzes the latest
 run's collection again as a new run, without collecting again; the same
 button is in a run's **Run details**. A run whose collection is gone says
 so instead.
+Re-analyzing reads the collection files again, so it needs them on this
+computer. Pathwarden keeps the latest run's collection from 1.0.0-rc.5 on.
+A run analyzed with an earlier release, or loaded from the run history,
+has none: the app says the collection is gone, and you collect again or
+analyze the same files again instead.
 
 **Additional Tier Zero** takes objects (search and pick one, or type its
 name or SID) and name patterns. In a pattern, `*` stands for any
