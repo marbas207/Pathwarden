@@ -843,21 +843,38 @@ fn action_name_of(t: &Table, i: usize) -> String {
         .unwrap_or_else(|| format!("action-{}", i + 1))
 }
 
-/// Whether a document's `tier_zero` holds a name pattern.
+/// Whether a document holds a name pattern: in `tier_zero`, or in a
+/// zone's `members`.
 fn has_pattern(doc: &DocumentMut) -> bool {
-    doc.get("tier_zero")
-        .and_then(Item::as_array)
-        .is_some_and(|a| {
-            a.iter()
-                .any(|v| v.as_str().is_some_and(crate::object_index::is_pattern))
-        })
+    let any = |a: &toml_edit::Array| {
+        a.iter()
+            .any(|v| v.as_str().is_some_and(crate::object_index::is_pattern))
+    };
+    let zone_has = |members: Option<&Item>| members.and_then(Item::as_array).is_some_and(any);
+    let in_zones = match doc.get("zone") {
+        Some(Item::ArrayOfTables(t)) => t.iter().any(|z| zone_has(z.get("members"))),
+        // `zone = [{ ... }]`, written by hand.
+        Some(Item::Value(toml_edit::Value::Array(a))) => a.iter().any(|z| {
+            z.as_inline_table()
+                .and_then(|t| t.get("members"))
+                .and_then(toml_edit::Value::as_array)
+                .is_some_and(any)
+        }),
+        _ => false,
+    };
+    in_zones
+        || doc
+            .get("tier_zero")
+            .and_then(Item::as_array)
+            .is_some_and(any)
 }
 
-/// Writes `format = 2` at the top of `doc` while its `tier_zero` holds a
-/// name pattern, and takes it off once none does: the oldest format that
-/// holds what the file says (docs/dev/formats.md). A release before
-/// 1.0.0-rc.5 would read `T0-*` as a literal name and quietly analyze with
-/// a smaller Tier Zero; format 2 makes it refuse the file instead. A
+/// Writes `format = 2` at the top of `doc` while its `tier_zero` or a
+/// zone's `members` holds a name pattern, and takes it off once none does:
+/// the oldest format that holds what the file says (docs/dev/formats.md).
+/// A release before 1.0.0-rc.5 would read `T0-*` as a literal name and
+/// quietly analyze with a smaller Tier Zero or zone; format 2 makes it
+/// refuse the file instead. A
 /// format this doesn't write (`format = 1` typed by hand, a newer one) is
 /// left as it is.
 pub fn sync_format(doc: &mut DocumentMut) {
@@ -2321,6 +2338,59 @@ mod tests {
                 Some("format = 2\ntier_zero = [\"T0-*\"]\n"),
             );
         assert!(!plain.contains("format ="), "{plain}");
+    }
+
+    /// A zone member pattern raises the format as a Tier Zero pattern
+    /// does, and taking it out lowers it again.
+    #[test]
+    fn a_zone_pattern_raises_the_format() {
+        let mut d = ConfigDoc::template();
+        let zone = |members: &[&str]| ZoneEdit {
+            name: "Service accounts".into(),
+            members: members.iter().map(|m| m.to_string()).collect(),
+            groups: vec!["SQL ADMINS@CONTOSO.LOCAL".into()],
+            ous: Vec::new(),
+        };
+        d.upsert_zone(None, None, &zone(&["SVC01@CONTOSO.LOCAL"]))
+            .unwrap();
+        assert!(!d.text().contains("format ="), "{}", d.text());
+        d.upsert_zone(Some(0), Some("Service accounts"), &zone(&["*_SVC@*"]))
+            .unwrap();
+        let text = d.text();
+        assert!(text.starts_with("format = 2\n"), "{text}");
+        assert_eq!(check(&text).unwrap().zones[0].members, ["*_SVC@*"]);
+        let raw: toml::Table = text.parse().unwrap();
+        assert!(!crate::formats::of_toml(&raw, "format", 1).is_known());
+        d.upsert_zone(
+            Some(0),
+            Some("Service accounts"),
+            &zone(&["SVC01@CONTOSO.LOCAL"]),
+        )
+        .unwrap();
+        assert!(!d.text().contains("format ="), "{}", d.text());
+        // A group with `*` in it is not a pattern: only members are.
+        let mut g = ConfigDoc::parse("[[zone]]\nname = \"Z\"\ngroups = [\"A*\"]\n").unwrap();
+        g.upsert_zone(
+            Some(0),
+            Some("Z"),
+            &ZoneEdit {
+                name: "Z".into(),
+                members: Vec::new(),
+                groups: vec!["A*".into()],
+                ous: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert!(!g.text().contains("format ="), "{}", g.text());
+        // Written by hand as an inline array.
+        let mut inline =
+            ConfigDoc::parse("zone = [{ name = \"Z\", members = [\"T1-*\"] }]\n").unwrap();
+        sync_format(&mut inline.doc);
+        assert!(
+            inline.text().starts_with("format = 2\n"),
+            "{}",
+            inline.text()
+        );
     }
 
     /// What counts as moving the history: another backend, folder,

@@ -34,6 +34,7 @@ pub fn routes() -> Router<Shared> {
         .route("/zones/{index}/edit", get(edit_page))
         .route("/api/objects", get(search))
         .route("/api/zones/preview", post(preview))
+        .route("/api/zones/pattern-preview", get(pattern_preview))
         .route("/api/zones", post(save))
         .route("/api/zones/{index}", delete(remove))
 }
@@ -115,8 +116,16 @@ async fn list_page(State(st): State<Shared>) -> Html<String> {
             if !z.ous.is_empty() {
                 parts.push(count(z.ous.len(), "OU", "OUs"));
             }
-            if !z.members.is_empty() {
-                parts.push(count(z.members.len(), "object", "objects"));
+            let patterns = z
+                .members
+                .iter()
+                .filter(|m| object_index::is_pattern(m))
+                .count();
+            if z.members.len() > patterns {
+                parts.push(count(z.members.len() - patterns, "object", "objects"));
+            }
+            if patterns > 0 {
+                parts.push(count(patterns, "pattern", "patterns"));
             }
             let sample: Vec<&str> = z
                 .groups
@@ -249,8 +258,10 @@ fn wizard(st: &AppState, index: Option<usize>, z: &ZoneConfig) -> Html<String> {
       {latest}
       <div class="kfilter" role="radiogroup" aria-label="Kind">{filter}</div>
       {picker}
+      <div class="pv card" id="zp-preview" hidden aria-live="polite"></div>
+      <p class="pv-more muted small" id="zp-preview-more" hidden></p>
       <h3 class="form-title">In this zone <span class="count" id="pick-count">0</span></h3>
-      <ul class="picks" id="picks" data-empty="Nothing added yet. Search above, or type a name, SID or distinguished name and press Add."></ul>
+      <ul class="picks" id="picks" data-empty="Nothing added yet. Search above, or type a name, SID, distinguished name or a pattern such as SRV-* and press Add."></ul>
     </div>
     <aside class="card wiz-preview" id="preview" aria-live="polite">
       <h2 class="sub first">Live preview</h2>
@@ -394,6 +405,79 @@ async fn preview(State(st): State<Shared>, Json(z): Json<ZoneEdit>) -> Response 
     }
 }
 
+#[derive(Deserialize)]
+struct PatternQuery {
+    #[serde(default)]
+    p: String,
+}
+
+/// What a zone member pattern matches in the latest run, in the words
+/// the wizard shows ([`zones::pattern_preview`]): the matches outside Tier
+/// Zero join the zone. `run` false without a run.
+async fn pattern_preview(State(st): State<Shared>, Query(q): Query<PatternQuery>) -> Response {
+    let pattern: String = q.p.trim().chars().take(2048).collect();
+    if !object_index::is_pattern(&pattern) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "A pattern has * or ? in it, such as SRV-*.",
+        );
+    }
+    let ws = st.ws();
+    let found = tokio::task::spawn_blocking(move || {
+        let (_, dir) = run_data::latest_with(&ws, run_data::OBJECTS_FILE)?;
+        let g = run_data::graph(&dir)?;
+        // An object's exact name with `*` or `?` in it: added as that object.
+        Some(zones::acts_as_pattern(&g, &pattern).then(|| zones::pattern_preview(&g, &pattern)))
+    })
+    .await
+    .ok()
+    .flatten();
+    match found {
+        Some(None) => Json(serde_json::json!({ "run": true, "exact": true })).into_response(),
+        found => Json(pattern_json(found.flatten().as_ref())).into_response(),
+    }
+}
+
+/// A zone pattern's preview as the wizard reads it: the Tier Zero card's
+/// shape ([`settings::preview_json`]) with the zone's sentences.
+fn pattern_json(p: Option<&pathwarden_core::tierzero::PatternPreview>) -> serde_json::Value {
+    let mut j = settings::preview_json(p);
+    let Some(p) = p else { return j };
+    let (broad, broad_why) = zones::pattern_broad_words(p);
+    j["detail"] = zones::pattern_detail(p).into();
+    j["more"] = zones::pattern_more(p).into();
+    j["broad"] = broad.into();
+    j["broad_why"] = broad_why.into();
+    j
+}
+
+/// The first of a zone's new member patterns that matches more than a tenth
+/// of the latest run's objects and wasn't confirmed: those are asked about
+/// on the page first. `existing` is the zone as saved, whose patterns
+/// aren't asked about again.
+fn unconfirmed_broad(
+    ws: &crate::workspace::Workspace,
+    members: &[String],
+    existing: &[String],
+    confirm: &[String],
+) -> Option<String> {
+    let same = |a: &String, b: &String| a.trim().eq_ignore_ascii_case(b.trim());
+    let new: Vec<&String> = members
+        .iter()
+        .filter(|m| object_index::is_pattern(m))
+        .filter(|m| !existing.iter().any(|e| same(e, m)))
+        .filter(|m| !confirm.iter().any(|c| same(c, m)))
+        .collect();
+    if new.is_empty() {
+        return None;
+    }
+    let (_, dir) = run_data::latest_with(ws, run_data::OBJECTS_FILE)?;
+    let g = run_data::graph(&dir)?;
+    new.into_iter()
+        .find(|m| zones::acts_as_pattern(&g, m) && zones::pattern_preview(&g, m).too_broad())
+        .cloned()
+}
+
 fn cap(list: Vec<String>) -> Vec<String> {
     list.into_iter()
         .take(10_000)
@@ -406,6 +490,9 @@ struct SaveBody {
     index: Option<usize>,
     expect: Option<String>,
     zone: ZoneEdit,
+    /// New member patterns the page asked about and was told to add anyway.
+    #[serde(default)]
+    confirm: Vec<String>,
 }
 
 async fn save(
@@ -415,6 +502,35 @@ async fn save(
 ) -> Response {
     if let Some(r) = settings::stale_page(&st, &headers, &["zone"]) {
         return r;
+    }
+    if body
+        .zone
+        .members
+        .iter()
+        .any(|m| object_index::is_pattern(m))
+    {
+        let existing = body
+            .index
+            .and_then(|i| settings::load(&st).config.zones.get(i).cloned())
+            .map(|z| z.members)
+            .unwrap_or_default();
+        let ws = st.ws();
+        let (members, confirm) = (body.zone.members.clone(), body.confirm.clone());
+        let broad = tokio::task::spawn_blocking(move || {
+            unconfirmed_broad(&ws, &members, &existing, &confirm)
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(p) = broad {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "{p} matches more than a tenth of the latest run's objects, so it needs a \
+                     confirmation. Type it again and choose Add it anyway."
+                ),
+            );
+        }
     }
     settings::edit(&st, move |d| {
         d.upsert_zone(body.index, body.expect.as_deref(), &body.zone)

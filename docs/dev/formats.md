@@ -109,7 +109,7 @@ notes say so under **Upgrade notes**.
 
 | File | Where | Format | A newer one |
 |---|---|---|---|
-| `pathwarden.toml` | Beside the command (`-c`), or in each environment of the app's workspace. | `format = N` at the top, absent means 1. This version reads 1 and 2. Format 2 (1.0.0-rc.5) is a file whose `tier_zero` holds a name pattern (an entry with `*` or `?`, such as `T0-*`): an older release would read the pattern as a literal name and quietly analyze with a smaller Tier Zero, so it must refuse the file instead. Pathwarden writes `format = 2` only while `tier_zero` holds a pattern, and takes the key off again when the last pattern goes; a file without one stays format 1, which every release reads. A `format` it doesn't write (1 typed by hand) is left as it is. An entry with `*` or `?` that a format 1 file already had is still read as a name when an object of the data has exactly that name or SID; otherwise it is a pattern. | Refused by every command, with "This pathwarden.toml was saved by a newer Pathwarden (format N). Update Pathwarden to read it." It is never rewritten. |
+| `pathwarden.toml` | Beside the command (`-c`), or in each environment of the app's workspace. | `format = N` at the top, absent means 1. This version reads 1 and 2. Format 2 (1.0.0-rc.5) is a file whose `tier_zero`, or a zone's `members`, holds a name pattern (an entry with `*` or `?`, such as `T0-*`): an older release would read the pattern as a literal name and quietly analyze with a smaller Tier Zero or zone, so it must refuse the file instead. A zone's `groups` and `ous` are never patterns. Pathwarden writes `format = 2` only while `tier_zero` or a zone's `members` holds a pattern, and takes the key off again when the last pattern goes; a file without one stays format 1, which every release reads. A `format` it doesn't write (1 typed by hand) is left as it is. An entry with `*` or `?` that a format 1 file already had is still read as a name when an object of the data has exactly that name or SID; otherwise it is a pattern. | Refused by every command, with "This pathwarden.toml was saved by a newer Pathwarden (format N). Update Pathwarden to read it." It is never rewritten. |
 | Unknown keys | `pathwarden.toml`. | Not a format change. | A near miss of a known key or section is refused as a typo everywhere: "[state]: unknown key `encryped`. Did you mean `encrypted`?". A near miss is one letter away from a known key, the same name without underscores (`tierzero`), its plural or singular (`outputs`, `zones`, `rule`), or a key holding the stem of a setting whose loss would weaken Pathwarden: `encrypt` or `push` anywhere in a `[state]` key (`encryption`, `no_push`), `tier` at the start of a top-level key (`tier0`). Any other unknown key: in the shared sections (`tier_zero`, `settings_folders` (from 0.3), `[rules]`, `[[suppress]]`, `[[zone]]`, `[management_planes]`, `[[mapping]]`) it is kept, named in a warning, and its entry is not applied; at the top level and in `[state]`, `[ingest]`, `[opengraph]` and `[collect]` it is named in a one-line warning and ignored: "[state]: `soon` is not a key this version of Pathwarden knows (a newer one may have written it); it is kept in the file and ignored." In `[[output]]` it goes to the plugin, and in `[[action]]` to the program; a singular or plural of the block's own keys (`rule` beside `rules`) is named in a warning, as it may have been meant as the filter. A newer version keeps its new keys out of typo range. The command line prints each warning; the app lists them on **Settings** under "pathwarden.toml has keys this version doesn't know, so they are ignored.", followed by notices that name no key. Pathwarden 0.1.9 and earlier refuse such a key, so a new key is written only when it isn't the default. |
 
 ### The history (a folder or a git repository)
@@ -138,13 +138,14 @@ The merge never changes `settings/pathwarden.toml`'s form: each merged
 entry is written into the sections older releases read, and the file stays
 at format 1, so a release on the same history that settles sections whole
 still reads a valid file (it sees the merged result as one change). The
-one exception is a Tier Zero pattern: while the shared `tier_zero` holds
-one, the file is written as format 2, as `pathwarden.toml` is, and the
+one exception is a name pattern: while the shared `tier_zero` or a shared
+zone's `members` holds one, the file is written as format 2, as `pathwarden.toml` is, and the
 releases before 1.0.0-rc.5 refuse it whole ("The repository's settings
 were saved by a newer Pathwarden. Update Pathwarden to sync them.")
 instead of applying the pattern as a name. A pattern is an entry like any
 other in the merge (its ID is the pattern in lower case), and the merged
-line names it: "Pattern T0-* added to Tier Zero". Upgrade every computer
+line names it: "Pattern T0-* added to Tier Zero". A zone is merged whole,
+as before, patterns included. Upgrade every computer
 that shares the settings to 1.0.0-rc.5 before adding a pattern.
 
 ### The app's workspace (`%LOCALAPPDATA%\Pathwarden`)

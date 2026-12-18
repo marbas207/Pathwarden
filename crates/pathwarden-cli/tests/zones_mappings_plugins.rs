@@ -702,3 +702,124 @@ members = ["D"]
     assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The settings files under `dir`, read.
+fn configs(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(configs(&p));
+        } else if p.file_name().is_some_and(|n| n == "pathwarden.toml") {
+            out.push(std::fs::read_to_string(&p).unwrap());
+        }
+    }
+    out
+}
+
+/// #26: a zone member can be a name pattern. Its preview is printed as
+/// the wizard shows it, one matching more than a tenth of the objects
+/// needs --force, and the file becomes format 2.
+#[test]
+fn zone_member_patterns_are_previewed_and_saved() {
+    let (dir, ws) = workspace("zone-patterns");
+    let ws = ws.as_str();
+    let out = ok(&run(
+        &dir,
+        &[
+            "zones",
+            "add",
+            "Service accounts",
+            "--member",
+            "svc_*",
+            "--workspace",
+            ws,
+        ],
+    ));
+    assert!(
+        out.contains("svc_*: This pattern matches 2 objects in the latest run. Neither of them is Tier Zero, so both join the zone."),
+        "{out}"
+    );
+    assert!(
+        out.contains("Joins the zone      User       SVC_SQL@CONTOSO.LOCAL"),
+        "{out}"
+    );
+    assert!(
+        out.contains("New objects that match join the zone at every analysis."),
+        "{out}"
+    );
+    assert!(out.contains("2 objects in the zone"), "{out}");
+    let text = configs(Path::new(ws)).join("\n");
+    assert!(text.contains("format = 2"), "{text}");
+    let o = run(&dir, &["zones", "list", "--workspace", ws]);
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("Service accounts  1 pattern"),
+        "{}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+    let o = ok(&run(
+        &dir,
+        &["zones", "show", "Service accounts", "--workspace", ws],
+    ));
+    assert!(
+        o.contains("Patterns, matched again at every analysis:\n  svc_*"),
+        "{o}"
+    );
+
+    // Everything: refused without --force, said once, nothing saved.
+    let all = run(
+        &dir,
+        &[
+            "zones",
+            "edit",
+            "Service accounts",
+            "--add-member",
+            "*",
+            "--workspace",
+            ws,
+        ],
+    );
+    let e = err(&all);
+    assert!(
+        e.contains("This pattern matches 25 of the 33 objects"),
+        "{e}"
+    );
+    assert!(
+        e.contains("With that much in one zone, Pathwarden can't show which paths matter most. Add --force to add it anyway."),
+        "{e}"
+    );
+    assert!(!String::from_utf8_lossy(&all.stdout).contains("25 of the 33"));
+    assert!(!configs(Path::new(ws)).join("\n").contains("\"*\""));
+    ok(&run(
+        &dir,
+        &[
+            "zones",
+            "edit",
+            "Service accounts",
+            "--add-member",
+            "*",
+            "--force",
+            "--workspace",
+            ws,
+        ],
+    ));
+    // Taken out again: back to format 1.
+    ok(&run(
+        &dir,
+        &[
+            "zones",
+            "edit",
+            "Service accounts",
+            "--remove-member",
+            "*",
+            "--remove-member",
+            "svc_*",
+            "--add-member",
+            "SVC_SQL@CONTOSO.LOCAL",
+            "--workspace",
+            ws,
+        ],
+    ));
+    let text = configs(Path::new(ws)).join("\n");
+    assert!(!text.contains("format ="), "{text}");
+}

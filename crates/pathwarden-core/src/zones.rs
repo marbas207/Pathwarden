@@ -2,7 +2,8 @@
 //! Tier 1 servers or the systems holding sensitive data. A zone is defined by
 //! explicit objects, groups (with nested members) and OUs (with everything
 //! below them, and the GPOs linked to them). Tier Zero objects are never zone members: they already sit
-//! above every zone.
+//! above every zone. A member can be a name pattern (`*`, `?`), matched again
+//! at every analysis as a Tier Zero pattern is ([`member_matches`]).
 
 use std::collections::{BTreeSet, HashSet, VecDeque};
 
@@ -14,12 +15,16 @@ use serde::{Deserialize, Serialize};
 use crate::analysis;
 use crate::graph::AdGraph;
 use crate::model::{EdgeKind, NodeKind};
+use crate::object_index::{is_pattern, pattern_matches};
+use crate::tierzero::PatternPreview;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct ZoneConfig {
     pub name: String,
-    /// Object IDs or names.
+    /// Object IDs or names, and name patterns (an entry with `*` or `?`):
+    /// every user, computer and group whose name or distinguished name
+    /// matches ([`member_matches`]).
     pub members: Vec<String>,
     /// Groups whose (nested) members belong to the zone, as do the groups.
     pub groups: Vec<String>,
@@ -78,6 +83,29 @@ fn lookup(g: &AdGraph, query: &str) -> Vec<NodeIndex> {
         .collect()
 }
 
+/// What a zone's member entry names: the object with that ID, name or
+/// distinguished name, or, for a name pattern, every user, computer and
+/// group whose name or distinguished name matches it
+/// ([`crate::object_index::pattern_matches`]). An entry with `*` or `?`
+/// that is an object's exact name keeps meaning that object, as a Tier
+/// Zero entry does.
+pub fn member_matches(g: &AdGraph, entry: &str) -> Vec<NodeIndex> {
+    let found = lookup(g, entry);
+    if !found.is_empty() || !is_pattern(entry) {
+        return found;
+    }
+    let pattern = entry.trim();
+    g.nodes()
+        .filter(|(_, n)| pattern_matches(pattern, n))
+        .map(|(ix, _)| ix)
+        .collect()
+}
+
+/// Whether a zone's member entry is a name pattern in `g` ([`member_matches`]).
+pub fn acts_as_pattern(g: &AdGraph, entry: &str) -> bool {
+    is_pattern(entry) && lookup(g, entry).is_empty()
+}
+
 fn contents(g: &AdGraph, ou: NodeIndex) -> Vec<NodeIndex> {
     let mut seen = HashSet::from([ou]);
     let mut queue = VecDeque::from([ou]);
@@ -100,7 +128,7 @@ pub fn resolve(g: &AdGraph, configs: &[ZoneConfig]) -> Vec<Zone> {
             let mut members = BTreeSet::new();
             let mut unresolved = Vec::new();
             for m in &c.members {
-                let found = lookup(g, m);
+                let found = member_matches(g, m);
                 if found.is_empty() {
                     unresolved.push(format!("member {m}"));
                 }
@@ -184,6 +212,14 @@ impl ZonePreview {
     pub fn warnings(&self, source: &str) -> Vec<String> {
         let mut out = Vec::new();
         for u in &self.unresolved {
+            // A pattern that matches nothing yet isn't a typo to fix: it
+            // applies when matching objects appear.
+            if let Some(p) = u.strip_prefix("member ").filter(|p| is_pattern(p)) {
+                out.push(format!(
+                    "Nothing in {source} matches the pattern {p} yet. It will apply when matching objects appear."
+                ));
+                continue;
+            }
             let entry = ["member ", "group ", "ou "]
                 .iter()
                 .find_map(|p| u.strip_prefix(p))
@@ -193,7 +229,13 @@ impl ZonePreview {
             ));
         }
         for t in &self.tier_zero {
-            out.push(format!("{t} is Tier Zero, so it is left out."));
+            if is_pattern(t) {
+                out.push(format!(
+                    "Everything {t} matches is Tier Zero, so it is left out."
+                ));
+            } else {
+                out.push(format!("{t} is Tier Zero, so it is left out."));
+            }
         }
         if self.population_percent > 50.0 {
             out.push(format!(
@@ -240,15 +282,19 @@ pub fn preview(g: &AdGraph, config: &ZoneConfig, sample: usize) -> ZonePreview {
         .map(|&ix| (rank(g.node(ix).kind), g.node(ix).name.as_str()))
         .collect();
     named.sort_unstable();
+    let only_tier_zero =
+        |found: Vec<NodeIndex>| !found.is_empty() && found.iter().all(|&ix| g.node(ix).tier_zero);
     let tier_zero = config
         .members
         .iter()
-        .chain(&config.groups)
-        .chain(&config.ous)
-        .filter(|q| {
-            let found = lookup(g, q);
-            !found.is_empty() && found.iter().all(|&ix| g.node(ix).tier_zero)
-        })
+        .filter(|q| only_tier_zero(member_matches(g, q)))
+        .chain(
+            config
+                .groups
+                .iter()
+                .chain(&config.ous)
+                .filter(|q| only_tier_zero(lookup(g, q))),
+        )
         .cloned()
         .collect();
     let people = |ix: NodeIndex| {
@@ -272,5 +318,173 @@ pub fn preview(g: &AdGraph, config: &ZoneConfig, sample: usize) -> ZonePreview {
         } else {
             100.0 * inside as f64 / population as f64
         },
+    }
+}
+
+/// What a zone member pattern matches in a run's objects: the zone
+/// wizard's preview and `pathwarden zones add`/`edit`, in the same words.
+/// `already` counts the matches that are Tier Zero, which a zone leaves
+/// out; the sentences are [`pattern_detail`], [`pattern_more`] and
+/// [`pattern_broad_words`] (the headline is [`PatternPreview::headline`]).
+pub fn pattern_preview(g: &AdGraph, pattern: &str) -> PatternPreview {
+    crate::tierzero::preview(g, pattern, &[])
+}
+
+/// After the headline: how much of what a pattern matches joins the zone.
+pub fn pattern_detail(p: &PatternPreview) -> String {
+    let num = crate::text::num;
+    let joins = |n: usize| match n {
+        1 => "1 joins the zone".to_string(),
+        n => format!("{} join the zone", num(n)),
+    };
+    match (p.matched, p.already) {
+        (0, _) => "It will apply when matching objects appear.".to_string(),
+        (1, 1) => "It is Tier Zero, so it is left out.".to_string(),
+        (1, _) => "It isn't Tier Zero, so it joins the zone.".to_string(),
+        (2, 0) => "Neither of them is Tier Zero, so both join the zone.".to_string(),
+        (2, 2) => "Both of them are Tier Zero, so neither joins the zone.".to_string(),
+        (n, 0) => format!(
+            "None of them is Tier Zero, so all {} join the zone.",
+            num(n)
+        ),
+        (n, a) if a == n => "All of them are Tier Zero, so none joins the zone.".into(),
+        (_, 1) => format!(
+            "One of them is Tier Zero and is left out, so {}.",
+            joins(p.adds())
+        ),
+        (_, a) => format!(
+            "{} of them are Tier Zero and are left out, so {}.",
+            num(a),
+            joins(p.adds())
+        ),
+    }
+}
+
+/// Under the objects: how many are shown, and that new matches join too.
+/// Empty when it matches nothing.
+pub fn pattern_more(p: &PatternPreview) -> String {
+    let later = "New objects that match join the zone at every analysis.";
+    match p.matched {
+        0 => String::new(),
+        m if p.samples.len() < m => format!(
+            "Showing {} of {}. {later}",
+            crate::text::num(p.samples.len()),
+            crate::text::num(m)
+        ),
+        _ => later.to_string(),
+    }
+}
+
+/// When [`PatternPreview::too_broad`] (more than a tenth of the run's
+/// objects): how much it matches, and why that is a problem. The question
+/// that follows is the caller's.
+pub fn pattern_broad_words(p: &PatternPreview) -> (String, String) {
+    let (head, _) = p.broad_words();
+    (
+        head,
+        "With that much in one zone, Pathwarden can't show which paths matter most.".to_string(),
+    )
+}
+
+#[cfg(test)]
+mod pattern_tests {
+    use super::*;
+    use crate::{load, LoadOptions};
+
+    fn forest() -> AdGraph {
+        let dir =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/forest");
+        load(&[dir], &LoadOptions::default()).unwrap().0
+    }
+
+    fn zone(members: &[&str]) -> ZoneConfig {
+        ZoneConfig {
+            name: "Z".into(),
+            members: members.iter().map(|m| m.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_member_pattern_matches_by_name_and_leaves_tier_zero_out() {
+        let g = forest();
+        let pattern = "*admin*@*";
+        let p = pattern_preview(&g, pattern);
+        assert!(p.matched >= 3 && p.already >= 1 && p.adds() >= 1, "{p:?}");
+        let z = resolve(&g, &[zone(&[pattern])]).pop().unwrap();
+        // Exactly what the pattern matches outside Tier Zero, nothing else.
+        assert_eq!(z.members.len(), p.adds(), "{z:?}");
+        assert!(z.unresolved.is_empty());
+        assert!(z
+            .members
+            .iter()
+            .all(|&ix| !g.node(ix).tier_zero && pattern_matches(pattern, g.node(ix))));
+        // Matched in any case.
+        let upper = resolve(&g, &[zone(&["*ADMIN*@*"])]).pop().unwrap();
+        assert_eq!(upper.members, z.members);
+        // The preview counts the same.
+        let pv = preview(&g, &zone(&[pattern]), PREVIEW_SAMPLE);
+        assert_eq!(pv.total, p.adds());
+    }
+
+    #[test]
+    fn a_pattern_that_matches_nothing_or_only_tier_zero_says_so() {
+        let g = forest();
+        let none = preview(&g, &zone(&["NOPE-*"]), PREVIEW_SAMPLE);
+        assert_eq!(none.total, 0);
+        assert_eq!(none.unresolved, ["member NOPE-*"]);
+        let w = none.warnings("the latest run");
+        assert_eq!(
+            w,
+            ["Nothing in the latest run matches the pattern NOPE-* yet. It will apply when matching objects appear."]
+        );
+        // ADMINISTRATOR@ and the Domain Admins are all Tier Zero.
+        let t0 = preview(&g, &zone(&["DOMAIN ADMINS@*"]), PREVIEW_SAMPLE);
+        assert_eq!(t0.total, 0);
+        assert_eq!(t0.tier_zero, ["DOMAIN ADMINS@*"]);
+        assert_eq!(
+            t0.warnings("the latest run"),
+            ["Everything DOMAIN ADMINS@* matches is Tier Zero, so it is left out."]
+        );
+    }
+
+    #[test]
+    fn pattern_words_say_what_joins_the_zone() {
+        let p = |matched, already| PatternPreview {
+            pattern: "X*".into(),
+            matched,
+            already,
+            objects: 100,
+            samples: Vec::new(),
+        };
+        assert_eq!(
+            pattern_detail(&p(2, 0)),
+            "Neither of them is Tier Zero, so both join the zone."
+        );
+        assert_eq!(
+            pattern_detail(&p(3, 2)),
+            "2 of them are Tier Zero and are left out, so 1 joins the zone."
+        );
+        assert_eq!(
+            pattern_detail(&p(5, 1)),
+            "One of them is Tier Zero and is left out, so 4 join the zone."
+        );
+        assert_eq!(
+            pattern_detail(&p(1, 1)),
+            "It is Tier Zero, so it is left out."
+        );
+        assert_eq!(pattern_more(&p(0, 0)), "");
+        assert_eq!(
+            pattern_more(&p(3, 0)),
+            "Showing 0 of 3. New objects that match join the zone at every analysis."
+        );
+        let broad = p(11, 0);
+        assert!(broad.too_broad());
+        let (head, why) = pattern_broad_words(&broad);
+        assert_eq!(
+            head,
+            "This pattern matches 11 of the 100 objects in the latest run."
+        );
+        assert!(why.contains("one zone"));
     }
 }

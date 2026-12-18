@@ -10,6 +10,7 @@ use anstream::println;
 use anyhow::{bail, Result};
 use clap::Subcommand;
 use pathwarden_core::config_edit::{zone_name_problem, ZoneEdit};
+use pathwarden_core::object_index::is_pattern;
 use pathwarden_core::text::{count, num};
 use pathwarden_core::zones::{self, ZoneConfig, ZonePreview};
 
@@ -36,12 +37,15 @@ pub(crate) enum ZonesAction {
         #[arg(long, display_order = 903)]
         json: bool,
     },
-    /// Add a zone: objects one by one, groups (with everyone nested in them)
-    /// and OUs (with everything below them).
+    /// Add a zone: objects one by one or by name pattern, groups (with
+    /// everyone nested in them) and OUs (with everything below them).
     Add {
         /// The zone's name, as reports and `--zone` show it.
         name: String,
-        /// An object (ID, NAME@DOMAIN or distinguished name); repeatable.
+        /// An object (ID, NAME@DOMAIN or distinguished name), or a name
+        /// pattern with * or ? (such as 'SRV-*'): every user, computer and
+        /// group whose name or distinguished name matches, at every
+        /// analysis; repeatable.
         #[arg(long = "member", value_name = "OBJECT")]
         members: Vec<String>,
         /// A group, with everyone nested in it; repeatable.
@@ -51,6 +55,10 @@ pub(crate) enum ZonesAction {
         /// repeatable.
         #[arg(long = "ou", value_name = "OU")]
         ous: Vec<String>,
+        /// Add a pattern that matches more than a tenth of the latest
+        /// analysis's objects anyway.
+        #[arg(long)]
+        force: bool,
         #[command(flatten)]
         at: WhereLocal,
     },
@@ -61,7 +69,7 @@ pub(crate) enum ZonesAction {
         /// A new name.
         #[arg(long, value_name = "NAME")]
         rename: Option<String>,
-        /// Add an object; repeatable.
+        /// Add an object, or a name pattern with * or ?; repeatable.
         #[arg(long, value_name = "OBJECT")]
         add_member: Vec<String>,
         /// Remove an object; repeatable.
@@ -79,6 +87,10 @@ pub(crate) enum ZonesAction {
         /// Remove an OU; repeatable.
         #[arg(long, value_name = "OU")]
         remove_ou: Vec<String>,
+        /// Add a pattern that matches more than a tenth of the latest
+        /// analysis's objects anyway.
+        #[arg(long)]
+        force: bool,
         #[command(flatten)]
         at: WhereLocal,
     },
@@ -192,10 +204,77 @@ fn made_of(z: &ZoneConfig) -> String {
     if !z.ous.is_empty() {
         parts.push(count(z.ous.len(), "OU", "OUs"));
     }
-    if !z.members.is_empty() {
-        parts.push(count(z.members.len(), "named object", "named objects"));
+    let patterns = z.members.iter().filter(|m| is_pattern(m)).count();
+    if z.members.len() > patterns {
+        parts.push(count(
+            z.members.len() - patterns,
+            "named object",
+            "named objects",
+        ));
+    }
+    if patterns > 0 {
+        parts.push(count(patterns, "pattern", "patterns"));
     }
     parts.join(" · ")
+}
+
+/// Before a save: what each new member pattern matches in the
+/// environment's latest analysis, as the wizard's preview says it. One
+/// that matches more than a tenth of the objects is refused without
+/// `--force`, in one message.
+fn check_patterns(t: &Target, new: &[String], force: bool) -> Result<()> {
+    let patterns: Vec<&String> = new.iter().filter(|m| is_pattern(m)).collect();
+    if patterns.is_empty() {
+        return Ok(());
+    }
+    let graph = t.ws.as_ref().and_then(|ws| {
+        pathwarden_ui::run_data::latest_with(ws, pathwarden_ui::run_data::OBJECTS_FILE)
+            .and_then(|(_, dir)| pathwarden_ui::run_data::graph(&dir))
+    });
+    let Some(g) = graph else {
+        println!("{}", pathwarden_core::tierzero::NO_RUN_TO_PREVIEW);
+        return Ok(());
+    };
+    for p in patterns {
+        if !zones::acts_as_pattern(&g, p) {
+            continue;
+        }
+        let pv = zones::pattern_preview(&g, p);
+        if pv.too_broad() {
+            let (head, why) = zones::pattern_broad_words(&pv);
+            if !force {
+                bail!(
+                    "{}: {head} {why} Add --force to add it anyway.",
+                    ui::safe(p)
+                );
+            }
+            println!("{}: {head} {why}", ui::safe(p));
+            continue;
+        }
+        println!(
+            "{}: {} {}",
+            ui::safe(p),
+            pv.headline(),
+            zones::pattern_detail(&pv)
+        );
+        for s in &pv.samples {
+            println!(
+                "  {:<19} {:<10} {}",
+                if s.already {
+                    "Tier Zero, left out"
+                } else {
+                    "Joins the zone"
+                },
+                s.kind,
+                ui::safe(&s.name)
+            );
+        }
+        let more = zones::pattern_more(&pv);
+        if !more.is_empty() {
+            println!("{more}");
+        }
+    }
+    Ok(())
 }
 
 fn zone_json(z: &ZoneConfig) -> serde_json::Value {
@@ -263,10 +342,13 @@ pub(crate) fn run(action: ZonesAction) -> Result<()> {
             }
             let b = ui::BOLD;
             println!("{b}{}{b:#}  {}", ui::safe(&z.name), made_of(z));
+            let (patterns, objects): (Vec<String>, Vec<String>) =
+                z.members.iter().cloned().partition(|m| is_pattern(m));
             for (title, list) in [
                 ("Groups, with everyone in them", &z.groups),
                 ("OUs, with everything below them", &z.ous),
-                ("Objects", &z.members),
+                ("Objects", &objects),
+                ("Patterns, matched again at every analysis", &patterns),
             ] {
                 if list.is_empty() {
                     continue;
@@ -283,9 +365,11 @@ pub(crate) fn run(action: ZonesAction) -> Result<()> {
             members,
             groups,
             ous,
+            force,
             at,
         } => {
             let t = config_cmd::target(&at.into())?;
+            check_patterns(&t, &members, force)?;
             let edit = ZoneEdit {
                 name,
                 members,
@@ -310,6 +394,7 @@ pub(crate) fn run(action: ZonesAction) -> Result<()> {
             remove_group,
             add_ou,
             remove_ou,
+            force,
             at,
         } => {
             if rename.is_none()
@@ -329,6 +414,17 @@ pub(crate) fn run(action: ZonesAction) -> Result<()> {
             let t = config_cmd::target(&at.into())?;
             let config = config_cmd::load(&t.path)?;
             let (index, z) = find(&config.zones, &name, &t)?;
+            // Patterns the zone has already aren't asked about again.
+            let new: Vec<String> = add_member
+                .iter()
+                .filter(|a| {
+                    !z.members
+                        .iter()
+                        .any(|m| m.trim().eq_ignore_ascii_case(a.trim()))
+                })
+                .cloned()
+                .collect();
+            check_patterns(&t, &new, force)?;
             let change = |list: &[String], add: &[String], remove: &[String], what: &str| {
                 let missing: Vec<&String> = remove
                     .iter()

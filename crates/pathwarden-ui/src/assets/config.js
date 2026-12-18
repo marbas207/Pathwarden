@@ -251,6 +251,60 @@
     });
   }
 
+  // A name pattern's preview (the Tier Zero card's and the zone wizard's):
+  // what it matches, or, when it matches more than a tenth of the run,
+  // the question with Add it anyway and Cancel. `tags` names a match that
+  // is Tier Zero already and one that isn't.
+  function line(strong, rest) {
+    var p = el("p", "pv-line");
+    p.appendChild(el("strong", null, strong));
+    if (rest) p.appendChild(document.createTextNode(" " + rest));
+    return p;
+  }
+  function drawPattern(card, more, j, tags, onYes, onNo) {
+    card.textContent = "";
+    card.className = "pv card";
+    more.hidden = true;
+    if (!j.run) {
+      card.appendChild(el("p", "pv-line", j.text));
+    } else if (j.too_broad) {
+      card.className = "pv card pv-warn";
+      card.appendChild(svg("i-alert"));
+      var body = el("div");
+      body.appendChild(line(j.broad, j.broad_why + " Do you want to add it anyway?"));
+      var acts = el("div", "pv-actions");
+      var yes = el("button", "btn", "Add it anyway");
+      yes.type = "button";
+      yes.addEventListener("click", onYes);
+      var no = el("button", "btn", "Cancel");
+      no.type = "button";
+      no.addEventListener("click", onNo);
+      acts.appendChild(yes);
+      acts.appendChild(no);
+      body.appendChild(acts);
+      card.appendChild(body);
+    } else {
+      card.appendChild(line(j.headline, j.detail));
+      if (j.samples && j.samples.length) {
+        var ul = el("ul", "pv-list");
+        j.samples.forEach(function (s) {
+          var li = el("li");
+          li.appendChild(el("span", "r-kind", s.kind));
+          var m = el("span", "r-main");
+          m.appendChild(el("span", "r-name", visible(s.name)));
+          if (s.dn) m.appendChild(el("span", "r-sub", visible(s.dn)));
+          li.appendChild(m);
+          li.appendChild(s.already ? el("span", "tag t0", tags[0]) : el("span", "pv-new", tags[1]));
+          ul.appendChild(li);
+        });
+        card.appendChild(ul);
+      }
+      if (j.more) { more.textContent = j.more; more.hidden = false; }
+    }
+    card.hidden = false;
+  }
+  function objectsWord(n) { return n === 1 ? "1 object" : n.toLocaleString("en-US") + " objects"; }
+
   // ---------------------------------------------------- object picker
   // <div class="picker" data-picker data-kinds="User,Group" [data-source="findings"]>
   function Picker(root, opts) {
@@ -462,54 +516,10 @@
         return null;
       });
     }
-    function line(strong, rest) {
-      var p = el("p", "pv-line");
-      p.appendChild(el("strong", null, strong));
-      if (rest) p.appendChild(document.createTextNode(" " + rest));
-      return p;
-    }
     function render(j) {
-      card.textContent = "";
-      card.className = "pv card";
-      more.hidden = true;
-      if (!j.run) {
-        card.appendChild(el("p", "pv-line", j.text));
-      } else if (j.too_broad) {
-        // More than a tenth of the run: asked first.
-        card.className = "pv card pv-warn";
-        card.appendChild(svg("i-alert"));
-        var body = el("div");
-        body.appendChild(line(j.broad, j.broad_why + " Do you want to add it anyway?"));
-        var acts = el("div", "pv-actions");
-        var yes = el("button", "btn", "Add it anyway");
-        yes.type = "button";
-        yes.addEventListener("click", function () { addPattern(j.q, true); });
-        var no = el("button", "btn", "Cancel");
-        no.type = "button";
-        no.addEventListener("click", function () { picker.input.value = ""; setTyped(""); picker.input.focus(); });
-        acts.appendChild(yes);
-        acts.appendChild(no);
-        body.appendChild(acts);
-        card.appendChild(body);
-      } else {
-        card.appendChild(line(j.headline, j.detail));
-        if (j.samples && j.samples.length) {
-          var ul = el("ul", "pv-list");
-          j.samples.forEach(function (s) {
-            var li = el("li");
-            li.appendChild(el("span", "r-kind", s.kind));
-            var m = el("span", "r-main");
-            m.appendChild(el("span", "r-name", visible(s.name)));
-            if (s.dn) m.appendChild(el("span", "r-sub", visible(s.dn)));
-            li.appendChild(m);
-            li.appendChild(s.already ? el("span", "tag t0", "Already Tier Zero") : el("span", "pv-new", "New to Tier Zero"));
-            ul.appendChild(li);
-          });
-          card.appendChild(ul);
-        }
-        if (j.more) { more.textContent = j.more; more.hidden = false; }
-      }
-      card.hidden = false;
+      drawPattern(card, more, j, ["Already Tier Zero", "New to Tier Zero"],
+        function () { addPattern(j.q, true); },
+        function () { picker.input.value = ""; setTyped(""); picker.input.focus(); });
     }
     var waitPreview = debounce(function (q) { preview(q); }, 200);
     function setTyped(q) {
@@ -557,7 +567,7 @@
     // A pattern's chip: how many objects it matches in the latest run.
     function countChip(li, j) {
       var n = li.querySelector("[data-pattern-n]");
-      if (n && j && j.run) n.textContent = j.matched === 1 ? "1 object" : j.matched.toLocaleString("en-US") + " objects";
+      if (n && j && j.run) n.textContent = objectsWord(j.matched);
     }
     // The saved patterns' counts, in one request.
     if (all(".chip-pattern", t0).length) {
@@ -1021,7 +1031,10 @@
     var picks = [];
     data.groups.forEach(function (v) { picks.push({ value: v, as: "group", kind: "Group" }); });
     data.ous.forEach(function (v) { picks.push({ value: v, as: "ou", kind: "OU" }); });
-    data.members.forEach(function (v) { picks.push({ value: v, as: "member", kind: null }); });
+    data.members.forEach(function (v) { picks.push({ value: v, as: "member", kind: isPattern(v) ? "Pattern" : null }); });
+    // Patterns added with "Add it anyway": the save says so. The zone's
+    // saved ones are saved again without asking.
+    var approved = [];
     var nameInput = $("zone-name");
     nameInput.value = data.name || "";
     var step = 1;
@@ -1029,6 +1042,7 @@
 
     var modes = {
       member: "Just this object",
+      pattern: "Every object it matches",
       group: "Group and everyone in it",
       ou: "OU and everything below it"
     };
@@ -1068,17 +1082,20 @@
         var li = el("li", "pick");
         var main = el("span", "r-main");
         main.appendChild(el("span", "r-name", p.value));
-        main.appendChild(el("span", "r-sub", p.kind ? p.kind : "Typed in"));
+        main.appendChild(el("span", "r-sub", p.kind === "Pattern"
+          ? "Pattern" + (typeof p.n === "number" ? " · " + objectsWord(p.n) : "")
+          : p.kind ? p.kind : "Typed in"));
         li.appendChild(main);
         var sel = el("select", "input mode");
         sel.setAttribute("aria-label", "How " + p.value + " is added");
-        var allowed = p.kind === "Group" ? ["group", "member"]
+        var allowed = p.kind === "Pattern" ? ["pattern"]
+          : p.kind === "Group" ? ["group", "member"]
           : (p.kind === "OU" || p.kind === "Container") ? ["ou", "member"]
           : p.kind ? ["member"] : ["member", "group", "ou"];
         allowed.forEach(function (m) {
           var o = el("option", null, modes[m]);
           o.value = m;
-          if (m === p.as) o.selected = true;
+          if (m === p.as || m === "pattern") o.selected = true;
           sel.appendChild(o);
         });
         if (allowed.length === 1) sel.disabled = true;
@@ -1094,12 +1111,70 @@
       });
     };
 
-    var add = function (value, as, kind) {
+    var add = function (value, as, kind, n) {
       var dup = picks.some(function (p) { return p.value.toUpperCase() === value.toUpperCase(); });
-      if (dup) { toast(value + " is already in the zone."); return; }
-      picks.push({ value: value, as: as, kind: kind });
+      if (dup) { toast(value + " is already in the zone."); return false; }
+      picks.push({ value: value, as: as, kind: kind, n: n });
       renderPicks();
       refreshPreview();
+      return true;
+    };
+
+    // A typed name pattern: what it matches, before it goes in.
+    var pcard = $("zp-preview");
+    var pmore = $("zp-preview-more");
+    var shown = null;
+    var pseq = 0;
+    var hidePattern = function () {
+      shown = null;
+      pcard.hidden = true;
+      pcard.textContent = "";
+      pmore.hidden = true;
+    };
+    var patternPreview = function (q) {
+      var mine = ++pseq;
+      return api("GET", "/api/zones/pattern-preview?p=" + encodeURIComponent(q)).then(function (j) {
+        if (mine !== pseq || zp.input.value.trim() !== q) return null;
+        j.q = q;
+        // An object's exact name with * or ? in it: no preview, added as it.
+        if (j.exact) { hidePattern(); shown = j; return j; }
+        shown = j;
+        drawPattern(pcard, pmore, j, ["Tier Zero, left out", "Joins the zone"],
+          function () { addPattern(q, true); },
+          function () { zp.input.value = ""; setTyped(""); zp.input.focus(); });
+        return j;
+      }, function (e) {
+        if (mine === pseq) { hidePattern(); toast(e.message); }
+        return null;
+      });
+    };
+    var waitPattern = debounce(function (q) { patternPreview(q); }, 200);
+    var setTyped = function (q) {
+      var pattern = isPattern(q);
+      if (zp.addButton) zp.addButton.lastChild.nodeValue = pattern ? " Add pattern" : " Add";
+      if (!pattern) { pseq++; hidePattern(); return; }
+      if (shown && shown.q === q) return;
+      waitPattern(q);
+    };
+    var addPattern = function (q, confirmed) {
+      var go = function (j) {
+        if (!j || j.q !== q) return;
+        if (j.exact) {
+          add(q, "member", null);
+          zp.input.value = "";
+          setTyped("");
+          return;
+        }
+        if (j.run && j.too_broad && !confirmed) {
+          var b = pcard.querySelector(".pv-actions .btn");
+          if (b) b.focus();
+          return;
+        }
+        if (add(q, "member", "Pattern", j.run ? j.matched : undefined) && confirmed) approved.push(q);
+        zp.input.value = "";
+        setTyped("");
+      };
+      if (shown && shown.q === q) go(shown); else patternPreview(q).then(go);
     };
 
     var kindFilter = function () {
@@ -1108,11 +1183,18 @@
     };
     var zp = new Picker(wiz.querySelector("[data-picker=zp]"), {
       kinds: kindFilter,
+      own: isPattern,
+      onInput: function (q) { setTyped(q); },
       onPick: function (r) {
         if (r.tier_zero) toast(r.name + " is Tier Zero, so it is left out.");
         add(r.name, r.adds_as, r.kind);
       },
-      onTyped: function (v) { add(v, /^(OU|CN)=/i.test(v) ? "ou" : "member", null); }
+      onTyped: function (v) {
+        if (!isPattern(v)) { add(v, /^(OU|CN)=/i.test(v) ? "ou" : "member", null); return true; }
+        // Kept in the field until the preview says it can go in.
+        addPattern(v, false);
+        return false;
+      }
     });
     all("input[name=kind]", wiz).forEach(function (r) { r.addEventListener("change", function () { zp.refresh(); $("zp-q").focus(); }); });
 
@@ -1193,7 +1275,8 @@
       row("Name", [z.name]);
       row("Groups, with everyone in them", z.groups);
       row("OUs, with everything below them", z.ous);
-      row("Objects", z.members);
+      row("Objects", z.members.filter(function (m) { return !isPattern(m); }));
+      row("Patterns, matched again at every analysis", z.members.filter(isPattern));
       r.appendChild(dl);
       var box = el("div", "review-preview");
       r.appendChild(box);
@@ -1207,12 +1290,19 @@
       saving(btn, wiz.querySelector("[data-panel='3']"), api("POST", "/api/zones", {
         index: data.index,
         expect: data.index === null ? null : data.name,
-        zone: body()
+        zone: body(),
+        confirm: approved
       }), function () { location.href = "/zones#saved"; });
     });
 
     renderPicks();
     refreshPreview();
+    // A saved zone's patterns: how many objects each matches now.
+    picks.filter(function (p) { return p.kind === "Pattern"; }).forEach(function (p) {
+      api("GET", "/api/zones/pattern-preview?p=" + encodeURIComponent(p.value)).then(function (j) {
+        if (j && j.run) { p.n = j.matched; renderPicks(); }
+      }, function () {});
+    });
     if (data.index !== null) goto(2); else nameInput.focus();
   }
 

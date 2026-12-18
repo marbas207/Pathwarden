@@ -54,8 +54,8 @@ pub struct Config {
     /// The file's format (docs/dev/formats.md): absent means 1. A file of a
     /// newer format than [`CONFIG_FORMAT`] is refused, never read as this
     /// version's or rewritten. Pathwarden writes `format = 2` only while
-    /// `tier_zero` holds a name pattern, which a format 1 reader would take
-    /// for a literal name ([`crate::config_edit::sync_format`]).
+    /// `tier_zero` or a zone's `members` holds a name pattern, which a
+    /// format 1 reader would take for a literal name ([`crate::config_edit::sync_format`]).
     pub format: Option<u32>,
     /// Extra object IDs, names or SIDs to treat as Tier Zero, and name
     /// patterns (an entry with `*` or `?`, [`crate::tierzero::mark`]).

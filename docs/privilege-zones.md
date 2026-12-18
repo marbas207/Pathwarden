@@ -23,10 +23,16 @@ only.
 
 1. In the rail, under **Configure**, click **Zones**, then **New zone**.
 2. Type the **Zone name** and click **Next: members**.
-3. Add users, computers, groups, OUs and GPOs. The **Live preview** shows
-   what the zone holds and warns about entries that match nothing. Click
-   **Next: review**.
-4. Click **Save zone**. The zone applies from the next analysis.
+3. Add users, computers, groups, OUs and GPOs, or type a name pattern such
+   as `SRV-*` and click **Add pattern**. While you type a pattern, the
+   preview shows what it matches in the latest run, and which of those
+   are Tier Zero and stay out of the zone. A pattern that matches more
+   than a tenth of the run's objects asks first: **Add it anyway** or
+   **Cancel**. The **Live preview** shows what the zone holds and warns
+   about entries that match nothing. Click **Next: review**.
+4. Click **Save zone**. The zone applies from the next analysis, or click
+   **Re-analyze with current settings** to see it now. Nothing is
+   collected again.
 
 ### On the command line
 
@@ -44,6 +50,7 @@ Or let `pathwarden zones add` write it, then check it:
 
 ```sh
 pathwarden zones add "Tier 1 servers" --group "TIER1 ADMINS@SCALE.LOCAL" --ou "OU=SERVERS,DC=SCALE,DC=LOCAL"
+pathwarden zones add "Service accounts" --member "*_SVC@*"
 pathwarden zones preview "Tier 1 servers" -i collection.zip
 pathwarden posture -i collection.zip -c pathwarden.toml
 pathwarden plan -i collection.zip -c pathwarden.toml --zone "Tier 1 servers"
@@ -55,7 +62,8 @@ More: [The app](ui.md).
 
 A zone is the union of its keys:
 
-- `members`: the listed objects only.
+- `members`: the listed objects only, and the objects each name pattern
+  matches.
 - `groups`: the group and all its members, nested groups included.
 - `ous`: the OU, everything below it, and the GPOs linked to it.
 
@@ -63,6 +71,16 @@ Write names as BloodHound shows them (`TIER1 ADMINS@SCALE.LOCAL`,
 `SQL01.SCALE.LOCAL`, `OU=SERVERS,DC=SCALE,DC=LOCAL`), or give a SID or GUID.
 Names match in any case. A zone can't be named "Tier Zero", and two zones
 can't share a name.
+
+A member with `*` or `?` is a name pattern: `*` stands for any characters
+and `?` for exactly one. It matches every user, computer and group whose
+name or distinguished name fits it, again at every analysis, so new
+servers named `SRV-*` join the zone without an edit. Groups and OUs are
+always exact names. `zones add` and `zones edit` print what a new pattern
+matches, and one that matches more than a tenth of the latest run's
+objects needs `--force`. A `pathwarden.toml` with a pattern is saved as
+format 2: releases before 1.0.0-rc.5 refuse it instead of reading the
+pattern as a name ([File formats](dev/formats.md#settings)).
 
 ## Planning zones
 

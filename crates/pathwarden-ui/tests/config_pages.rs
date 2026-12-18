@@ -2227,3 +2227,95 @@ async fn the_latest_runs_upload_is_kept_for_a_re_analysis() {
     assert!(!d.contains(r#"data-pw-run="reanalyze""#));
     assert!(!d.contains(&format!(r#"data-reanalyze-run="{first}""#)));
 }
+
+/// #26: the zone wizard's pattern preview, in the zone's words, and the
+/// save's check of a pattern that matches more than a tenth of the run.
+#[tokio::test]
+async fn zone_member_patterns_are_previewed_and_saved() {
+    let a = app("zone-patterns");
+    let get = |p: &str| {
+        format!(
+            "/api/zones/pattern-preview?p={}",
+            p.replace('*', "%2A").replace('@', "%40")
+        )
+    };
+    let (s, b) = a.get(&get("SVC_*")).await;
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["run"], false);
+    let (s, _) = a.get(&get("JDOE@CONTOSO.LOCAL")).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    a.analyze(testdata("forest")).await;
+    let (_, b) = a.get(&get("svc_*")).await;
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["matched"], 2, "{v}");
+    assert_eq!(
+        v["detail"],
+        "Neither of them is Tier Zero, so both join the zone."
+    );
+    assert_eq!(
+        v["more"],
+        "New objects that match join the zone at every analysis."
+    );
+    let (_, b) = a.get(&get("*")).await;
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["too_broad"], true);
+    assert_eq!(
+        v["broad_why"],
+        "With that much in one zone, Pathwarden can't show which paths matter most."
+    );
+
+    // The wizard has the preview's place and the hint.
+    let (_, page) = a.get("/zones/new").await;
+    assert!(page.contains(r#"id="zp-preview""#), "{page}");
+    assert!(page.contains("or a pattern such as SRV-* and press Add."));
+
+    // The live preview resolves the pattern.
+    let (_, v) = a
+        .json(
+            Method::POST,
+            "/api/zones/preview",
+            json!({"name": "Service accounts", "members": ["svc_*"]}),
+        )
+        .await;
+    assert_eq!(v["preview"]["total"], 2, "{v}");
+
+    // Too broad and not confirmed: refused; confirmed: saved.
+    let zone = json!({"name": "Service accounts", "members": ["svc_*", "*"]});
+    let (s, v) = a
+        .json(
+            Method::POST,
+            "/api/zones",
+            json!({"index": null, "expect": null, "zone": zone}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(
+        v["error"],
+        "* matches more than a tenth of the latest run's objects, so it needs a confirmation. \
+         Type it again and choose Add it anyway."
+    );
+    assert!(a.config().is_none_or(|t| !t.contains("Service accounts")));
+    let (s, v) = a
+        .json(
+            Method::POST,
+            "/api/zones",
+            json!({"index": null, "expect": null, "zone": zone, "confirm": ["*"]}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let text = a.config().unwrap();
+    assert!(text.starts_with("format = 2"), "{text}");
+    // Saved again with the same patterns: not asked again.
+    let (s, v) = a
+        .json(
+            Method::POST,
+            "/api/zones",
+            json!({"index": 0, "expect": "Service accounts", "zone": zone}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (_, list) = a.get("/zones").await;
+    assert!(list.contains("2 patterns"), "{list}");
+}
