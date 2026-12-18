@@ -9,12 +9,11 @@ what is next. The open issues on GitHub are the detailed list.
 
 ## 1.0 release candidates
 
-1.0.0-rc.4 is out: clearer wording across the app, plain LDAP where LDAPS
-fails, a simpler way to add plugins and actions, and plugin tickets shown on
-their findings. From here to 1.0, release candidates carry fixes and making
+1.0.0-rc.5 is out: fixes reported against rc.4 (#20, #22, #23), Tier Zero
+by name pattern with re-analyze using current settings (#19), and name patterns
+in zones (#26). From here to 1.0, release candidates carry fixes and making
 existing features easier to use.
 
-- **1.0.0-rc.5:** fixes reported against rc.4 (#20, #22, #23), plus Tier Zero by name pattern and re-analyze with current settings (#19), and name patterns in zones (#26).
 - **1.0:** when the release candidates have run without new problems.
 
 ## After 1.0
